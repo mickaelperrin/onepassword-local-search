@@ -379,17 +379,37 @@ class TestOpParity:
         for value in ("généré", "tab\there", "line\nbreak", ""):
             assert sanitize_text(value) == value
 
-    def test_the_personal_vault_is_named_the_way_op_names_it(self, fixture_db, tmp_path):
-        """Its stored attributes still say "Private", the name it had before
-        1Password renamed it; the app and `op` both show "Personal"."""
+    def test_the_personal_vault_is_named_by_account_type(self, fixture_db, tmp_path):
+        """Its stored attributes say "Private" in both cases, the name it carried
+        before the rename. 1Password shows "Personal" on an individual account and
+        "Employee" on a business one, so the vault alone cannot tell you."""
         service = build_service(fixture_db, tmp_path)
         call(service, Command.UNLOCK)
+        types = {a.account_uuid: a.account_type for a in fixture_db.accounts}
+        assert set(types.values()) == {"I", "B"}, "the fixture must carry one of each"
+
         personal = [
             v for v in call(service, Command.VAULTS)
             if fixture_db.vaults[v["id"]]["type"] == "P"
         ]
         assert personal, "the fixture must contain a personal vault"
-        assert all(v["name"] == "Personal" for v in personal)
+        for vault in personal:
+            expected = "Employee" if types[vault["account_uuid"]] == "B" else "Personal"
+            assert vault["name"] == expected
+
+    def test_a_zero_width_space_is_stripped(self):
+        """One real item carries a leading U+200B that `op` returns trimmed."""
+        from onepassword_local_search.daemon.service import sanitize_text
+
+        assert sanitize_text("\u200bJUSTVITRINE") == "JUSTVITRINE"
+
+    def test_meaningful_invisibles_survive(self):
+        """The zero-width joiner is load-bearing in emoji sequences and in Arabic and
+        Indic scripts; stripping it with the rest would corrupt real text."""
+        from onepassword_local_search.daemon.service import sanitize_text
+
+        family = "\U0001F468\u200d\U0001F469"
+        assert sanitize_text(family) == family
 
     def test_an_empty_additional_information_becomes_null(self, fixture_db, tmp_path):
         """`op` omits the key; an empty string would be a search token that matches

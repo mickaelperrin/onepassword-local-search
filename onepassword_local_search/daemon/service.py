@@ -37,19 +37,28 @@ from onepassword_local_search.models.categories import category_name
 
 #: `vaults.data.vault_type` for the account's built-in personal vault.
 PERSONAL_VAULT_TYPE = "P"
-PERSONAL_VAULT_NAME = "Personal"
+
+#: What 1Password calls that vault, which depends on the kind of account it belongs
+#: to: "Personal" on an individual or family account, "Employee" on a business one.
+#: Its stored attributes say "Private" in both cases -- the name it carried before
+#: the rename -- so neither can be read off the vault alone.
+PERSONAL_VAULT_NAME_BY_ACCOUNT_TYPE = {"B": "Employee"}
+PERSONAL_VAULT_NAME_DEFAULT = "Personal"
 
 
-def _decrypt_vault_name(vault: dict, decryptor) -> str | None:
+def _decrypt_vault_name(vault: dict, decryptor, account_type: str | None = None) -> str | None:
     """A vault's display name, as 1Password shows it.
 
-    The built-in personal vault still stores "Private" in its attributes -- the name
-    it carried before 1Password renamed it -- while the app and `op` both display
-    "Personal". Measured: 2109 items in that one vault disagreed with `op` until this
-    mapping was applied.
+    The built-in personal vault stores "Private" in its attributes, the name it
+    carried before the rename, while the app and `op` show "Personal" on an
+    individual account and "Employee" on a business one. Measured against 5426 real
+    items: 2109 disagreed until the first half of this was applied, 466 more until
+    the account type was taken into account.
     """
     if vault.get("vault_type") == PERSONAL_VAULT_TYPE:
-        return PERSONAL_VAULT_NAME
+        return PERSONAL_VAULT_NAME_BY_ACCOUNT_TYPE.get(
+            account_type, PERSONAL_VAULT_NAME_DEFAULT
+        )
     attrs = vault.get("enc_attrs")
     if not attrs:
         return None
@@ -68,16 +77,32 @@ _NONCHARACTERS = frozenset(
 )
 
 
+#: Invisible characters that carry no meaning of their own and that `op` strips: a
+#: line-break hint, an encoding artefact, and a no-break hint. Deliberately NOT the
+#: zero-width joiner or non-joiner (U+200C, U+200D), which are load-bearing in Arabic
+#: and Indic scripts and in emoji sequences -- dropping those would corrupt real text.
+_MEANINGLESS_INVISIBLES = frozenset({0x200B, 0x2060, 0xFEFF})
+
+
+def _is_droppable(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        code in _NONCHARACTERS
+        or code in _MEANINGLESS_INVISIBLES
+        or (code < 32 and ch not in "\t\n\r")
+    )
+
+
 def sanitize_text(value):
-    """Drop noncharacters and C0 controls from a string meant to be displayed."""
+    """Clean a string meant to be displayed, the way `op` does.
+
+    Surrounding whitespace goes too: one real item carries a leading zero-width
+    space, and `op` returns it trimmed.
+    """
     if not isinstance(value, str):
         return value
-    if not any(ord(ch) in _NONCHARACTERS or (ord(ch) < 32 and ch not in "\t\n\r") for ch in value):
-        return value
-    return "".join(
-        ch for ch in value
-        if ord(ch) not in _NONCHARACTERS and (ord(ch) >= 32 or ch in "\t\n\r")
-    )
+    cleaned = "".join(ch for ch in value if not _is_droppable(ch)).strip()
+    return cleaned
 
 
 from onepassword_local_search.services.AccountService import AccountService
@@ -252,6 +277,7 @@ class DaemonService:
     def _cmd_vaults(self, params: dict, client_name: str) -> list[dict]:
         service = self._account_service()
         wanted = params.get("account_uuids")
+        account_types = self._account_types()
         vaults = []
         for vault in self.storage.get_vaults():
             account_uuid = vault["account_uuid"]
@@ -265,7 +291,8 @@ class DaemonService:
             vaults.append(
                 {
                     "id": vault["vault_uuid"],
-                    "name": _decrypt_vault_name(vault, decryptor) or vault["vault_uuid"],
+                    "name": _decrypt_vault_name(vault, decryptor, account_types.get(account_uuid))
+                    or vault["vault_uuid"],
                     "account_uuid": account_uuid,
                     "type": vault.get("vault_type"),
                 }
@@ -339,6 +366,10 @@ class DaemonService:
         return {"code": code, "seconds_remaining": 30 - int(time.time()) % 30}
 
     # -- helpers -------------------------------------------------------------
+
+    def _account_types(self) -> dict[str, str | None]:
+        """`accounts.data.account_type`, which decides what the personal vault is called."""
+        return {a["account_uuid"]: a.get("account_type") for a in self.storage.get_accounts()}
 
     def _account_service(self) -> AccountService:
         service = self.session.account_service
@@ -479,6 +510,7 @@ class DaemonService:
         cached = getattr(self, "_vault_names", None)
         if cached is None or self._vault_names_fingerprint != self._overview_fingerprint:
             cached = {}
+            account_types = self._account_types()
             for vault in self.storage.get_vaults():
                 account_uuid = vault["account_uuid"]
                 if account_uuid not in service.decryptors:
@@ -486,7 +518,7 @@ class DaemonService:
                 decryptor = service.decryptors[account_uuid]
                 if not decryptor.keyring.has(f"vault:{vault['vault_uuid']}"):
                     continue
-                name = _decrypt_vault_name(vault, decryptor)
+                name = _decrypt_vault_name(vault, decryptor, account_types.get(account_uuid))
                 if name:
                     cached[vault["vault_uuid"]] = name
             self._vault_names = cached

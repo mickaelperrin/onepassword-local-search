@@ -76,6 +76,9 @@ class AccountSpec:
     email: str
     master_password: str
     secret_key: str
+    #: "I" individual, "B" business. Decides what the built-in personal vault is
+    #: called, so the fixture carries one of each.
+    account_type: str = "I"
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,7 @@ class FixtureSpec:
             # passwords, so unlocking must never assume a single shared one.
             master_password="another entirely different phrase",
             secret_key="A3-ZYXWVU-TSRQPN-MLKJH-GFDCB-98765-43222",
+            account_type="B",
         ),
     )
     vaults_per_account: int = 3
@@ -229,7 +233,7 @@ def _build_account(
                 {
                     "user_uuid": f"USER{account.account_uuid[4:]}",
                     "user_email": account.email,
-                    "account_type": "I",
+                    "account_type": account.account_type,
                     "sign_in_url": "https://example.invalid",
                 }
             ),
