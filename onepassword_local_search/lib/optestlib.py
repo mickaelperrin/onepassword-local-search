@@ -15,8 +15,10 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers, RSAP
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from onepassword_local_search.exceptions.ManagedException import ManagedException
-import six
-import struct
+
+# DEPRECATED: superseded by onepassword_local_search.crypto.primitives.
+# Kept only until the legacy CryptoService chain is retired, because OnePassword
+# and CliSimple still reach it through that chain.
 
 
 def aes_decrypt(ct, key, iv, tag):
@@ -25,17 +27,17 @@ def aes_decrypt(ct, key, iv, tag):
     return decryptor.update(ct) + decryptor.finalize_with_tag(tag)
 
 
-def intarr2long(arr):
-    return int(''.join(["%02x" % byte for byte in arr]), 16)
-
-
 def base64_to_long(data):
-    if isinstance(data, six.text_type):
-        data = data.encode("ascii")
+    """Decode a base64url big-endian integer.
 
-    # urlsafe_b64decode will happily convert b64encoded data
-    _d = urlsafe_b64decode(bytes(data) + b'==')
-    return intarr2long(struct.unpack('%sB' % len(_d), _d))
+    Used to rely on `six` -- which this project never declared as a dependency,
+    inheriting it transitively from `pyjwkest` -- plus `struct`, to walk the bytes
+    one at a time. `int.from_bytes` is the same operation, and dropping it removes
+    an undeclared import that would have broken any clean install.
+    """
+    if isinstance(data, str):
+        data = data.encode("ascii")
+    return int.from_bytes(urlsafe_b64decode(bytes(data) + b'=='), 'big')
 
 
 def rsa_decrypt(key_raw, ct):
