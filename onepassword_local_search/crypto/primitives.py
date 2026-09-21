@@ -47,9 +47,20 @@ def b64u_decode(value: str | bytes) -> bytes:
     return base64.urlsafe_b64decode(value + b"=" * (-len(value) % 4))
 
 
+def b64u_encode(value: bytes) -> str:
+    """Encode base64url without padding, the way 1Password writes it."""
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
 def b64u_int(value: str | bytes) -> int:
     """Decode a base64url big-endian integer, as JWK encodes RSA members."""
     return int.from_bytes(b64u_decode(value), "big")
+
+
+def b64u_from_int(value: int) -> str:
+    """Encode an integer as a base64url big-endian JWK member."""
+    length = max(1, (value.bit_length() + 7) // 8)
+    return b64u_encode(value.to_bytes(length, "big"))
 
 
 def aes_gcm_decrypt(key: bytes, iv: bytes, ciphertext: bytes, aad: bytes | None = None) -> bytes:
