@@ -35,6 +35,7 @@ from platform import system
 from typing import Iterator
 
 from onepassword_local_search.exceptions.ManagedException import ManagedException
+from onepassword_local_search.models.categories import SYSTEM_CATEGORY_UUIDS
 
 #: `objects_associated.type` for a keyset. Measured, not documented.
 TYPE_KEYSET = 36
@@ -245,6 +246,7 @@ class StorageService:
         account_uuids: list[str] | None = None,
         vault_uuids: list[str] | None = None,
         include_archived: bool = False,
+        include_system: bool = False,
     ) -> Iterator[dict]:
         """Stream items, trashed ones excluded by default.
 
@@ -264,6 +266,10 @@ class StorageService:
         if not include_archived:
             clauses.append("json_extract(data, '$.state') = ?")
             params.append(STATE_ACTIVE)
+        if not include_system and SYSTEM_CATEGORY_UUIDS:
+            placeholders = ",".join("?" * len(SYSTEM_CATEGORY_UUIDS))
+            clauses.append(f"json_extract(data, '$.category_uuid') NOT IN ({placeholders})")
+            params.extend(sorted(SYSTEM_CATEGORY_UUIDS))
 
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         cursor = self.connection.execute(

@@ -77,7 +77,18 @@ def main() -> int:
         return 2
     print(f"  unlocked in {elapsed:.2f}s (includes typing)")
 
-    emails = {r.account_uuid: r.email for r in results if r.ok}
+    # `op --account` wants a shorthand, a URL or a user UUID -- an e-mail address
+    # is rejected with "found no accounts for filter". Measured the hard way.
+    handles = {}
+    for result in results:
+        if not result.ok:
+            continue
+        try:
+            handles[result.account_uuid] = config.get_shorthand_from_account_uuid(
+                result.account_uuid
+            )
+        except Exception:
+            handles[result.account_uuid] = result.account_uuid
 
     print("\nListing (overviews only, no secret touched)...")
     started = time.perf_counter()
@@ -107,7 +118,7 @@ def main() -> int:
         mine = item.get(FIELD, strict=False)
         local_times.append(time.perf_counter() - started)
 
-        theirs, error = op_value(item.uuid, emails[item.accountUuid], FIELD)
+        theirs, error = op_value(item.uuid, handles[item.accountUuid], FIELD)
         title = (item.overview.get("title") or "")[:38]
         if error is not None:
             print(f"  skip {item.uuid}  {title:<40} op: {error[:50]}")

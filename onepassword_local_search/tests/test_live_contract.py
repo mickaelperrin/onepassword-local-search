@@ -131,3 +131,24 @@ class TestAlgorithmInventory:
         """If a new object type appears it may carry something we should read."""
         types = {row[0] for row in live.connection.execute("SELECT DISTINCT type FROM objects_associated")}
         assert TYPE_KEYSET in types
+
+
+class TestCategoryCoverage:
+    """An unknown category silently strips actions from items in Raycast.
+
+    `actionsForItem` has a `default` branch and so does the icon lookup, which
+    means a mapping gap degrades the menu without raising anywhere. It has to
+    fail here instead.
+    """
+
+    def test_every_category_in_use_is_known(self, live):
+        from onepassword_local_search.models.categories import CATEGORY_NAMES
+
+        seen = set()
+        for row in live.iter_items():
+            seen.add(str(row.get("category_uuid")))
+        unknown = seen - set(CATEGORY_NAMES)
+        assert not unknown, (
+            f"unmapped category id(s) {sorted(unknown)}; add them to "
+            f"models/categories.py, checking the name against `op item list --format=json`"
+        )
