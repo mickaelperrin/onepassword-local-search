@@ -24,6 +24,8 @@ class Item:
     uuid: str
     vaultId: str
     accountUuid: str
+    categoryUuid: str | None
+    isFavorite: bool
     encryptedOverview: dict
     encryptedDetails: dict
     overview: dict
@@ -33,6 +35,10 @@ class Item:
         self.uuid = row["item_uuid"]
         self.vaultId = row["vault_uuid"]
         self.accountUuid = row.get("account_uuid")
+        # Both live in the row's plaintext payload rather than in the encrypted
+        # overview, so they are available before anything is decrypted.
+        self.categoryUuid = row.get("category_uuid")
+        self.isFavorite = bool(row.get("is_favorite"))
         self.encryptedOverview = row.get("overview")
         self.encryptedDetails = row.get("details")
         self.overview = {}

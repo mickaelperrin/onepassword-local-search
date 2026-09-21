@@ -1,0 +1,336 @@
+"""Tests for the daemon: framing, the lock policy, quota, enrolment and audit.
+
+The interesting ones here are not about happy paths. They pin down the properties
+that are easy to write and easy to lose: that polling `status` cannot hold a
+session open forever, that one authorisation cannot be spent on unlimited
+secrets, that one client's authorisation does not extend to another, and that no
+secret ever reaches the audit log.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from onepassword_local_search.daemon.audit import AuditLog
+from onepassword_local_search.daemon.peers import PeerRegistry
+from onepassword_local_search.daemon.protocol import (
+    Command,
+    ErrorCode,
+    NON_REFRESHING,
+    SECRET_BEARING,
+    ProtocolError,
+    Request,
+    encode_error,
+    encode_ok,
+)
+from onepassword_local_search.daemon.session import (
+    DaemonSession,
+    LockPolicy,
+    QuotaExceeded,
+    QuotaPolicy,
+    State,
+)
+
+
+class FakeClock:
+    """A clock we drive, so expiry can be tested without waiting for it."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class TestProtocol:
+    def test_a_valid_request_decodes(self):
+        request = Request.decode(b'{"id":7,"cmd":"get","params":{"item_uuid":"x"},"token":"t"}')
+        assert request.cmd == "get"
+        assert request.params == {"item_uuid": "x"}
+        assert request.token == "t"
+
+    def test_malformed_json_is_named(self):
+        with pytest.raises(ProtocolError, match="malformed JSON"):
+            Request.decode(b"{not json")
+
+    def test_a_non_object_is_refused(self):
+        with pytest.raises(ProtocolError, match="JSON object"):
+            Request.decode(b"[1,2,3]")
+
+    def test_a_future_protocol_version_is_refused(self):
+        """Better a named refusal than silently misreading a newer shape."""
+        with pytest.raises(ProtocolError, match="not supported"):
+            Request.decode(b'{"v":99,"cmd":"ping"}')
+
+    def test_a_missing_command_is_refused(self):
+        with pytest.raises(ProtocolError, match="missing command"):
+            Request.decode(b'{"v":1}')
+
+    def test_an_oversized_request_is_refused_not_buffered(self):
+        with pytest.raises(ProtocolError, match="too large"):
+            Request.decode(b"x" * (1024 * 1024 + 1))
+
+    def test_responses_are_newline_terminated(self):
+        """The framing relies on it, and json.dumps escapes any newline inside."""
+        assert encode_ok(1, {"a": "b\nc"}).endswith(b"\n")
+        assert encode_ok(1, {"a": "b\nc"}).count(b"\n") == 1
+
+    def test_error_responses_carry_a_code(self):
+        decoded = json.loads(encode_error(3, ErrorCode.LOCKED, "nope"))
+        assert decoded["ok"] is False
+        assert decoded["error"]["code"] == "locked"
+
+    def test_status_and_ping_are_declared_non_refreshing(self):
+        """If this ever loosens, Raycast's polling would hold sessions open
+        forever and the ten-minute expiry would never fire."""
+        assert Command.STATUS in NON_REFRESHING
+        assert Command.PING in NON_REFRESHING
+        assert Command.GET not in NON_REFRESHING
+
+    def test_secret_bearing_commands_are_declared(self):
+        assert SECRET_BEARING == {Command.GET, Command.TOTP}
+
+
+class TestSessionStates:
+    @pytest.fixture
+    def session(self):
+        clock = FakeClock()
+        session = DaemonSession(clock=clock, wall_clock=FakeClock(500.0))
+        session._clock = clock
+        return session, clock
+
+    def test_without_keys_everything_is_locked(self, session):
+        state, _ = session
+        assert state.state_for("cli") is State.LOCKED
+
+    def test_with_keys_but_no_authorisation_it_is_unauthorized(self, session):
+        state, _ = session
+        state.adopt(_FakeAccountService())
+        assert state.state_for("cli") is State.UNAUTHORIZED
+
+    def test_authorising_makes_it_serve(self, session):
+        state, _ = session
+        state.adopt(_FakeAccountService())
+        state.authorize("cli")
+        assert state.state_for("cli") is State.AUTHORIZED
+
+    def test_idling_drops_to_unauthorized_but_keeps_the_keys(self, session):
+        """The distinction the whole design rests on: after ten minutes you need
+        a fingerprint, not a master password."""
+        state, clock = session
+        state.adopt(_FakeAccountService())
+        state.authorize("cli")
+        clock.advance(LockPolicy().idle_ttl_s + 1)
+        state.tick()
+        assert state.state_for("cli") is State.UNAUTHORIZED
+        assert state.has_keys is True
+
+    def test_the_hard_limit_discards_the_keys(self, session):
+        state, clock = session
+        state.adopt(_FakeAccountService())
+        state.authorize("cli")
+        clock.advance(LockPolicy().hard_ttl_s + 1)
+        state.tick()
+        assert state.state_for("cli") is State.LOCKED
+        assert state.has_keys is False
+
+    def test_clock_drift_is_read_as_a_suspend(self):
+        """The monotonic clock stops while macOS sleeps and the wall clock does
+        not, so their divergence measures the nap with no PyObjC dependency."""
+        monotonic = FakeClock(1000.0)
+        wall = FakeClock(5000.0)
+        session = DaemonSession(clock=monotonic, wall_clock=wall)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+
+        monotonic.advance(1)
+        wall.advance(3600)  # an hour of wall time, a second of uptime
+        events = session.tick()
+
+        assert any("suspend" in event for event in events)
+        assert session.state_for("cli") is State.UNAUTHORIZED
+        assert session.has_keys is True
+
+    def test_ordinary_jitter_is_not_read_as_a_suspend(self):
+        monotonic = FakeClock(1000.0)
+        wall = FakeClock(5000.0)
+        session = DaemonSession(clock=monotonic, wall_clock=wall)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        monotonic.advance(5)
+        wall.advance(6)
+        assert not any("suspend" in event for event in session.tick())
+        assert session.state_for("cli") is State.AUTHORIZED
+
+
+class TestPerClientAuthorisation:
+    def test_one_client_authorising_does_not_authorise_another(self):
+        """Raycast proving presence must not silently authorise a terminal."""
+        session = DaemonSession()
+        session.adopt(_FakeAccountService())
+        session.authorize("raycast")
+        assert session.state_for("raycast") is State.AUTHORIZED
+        assert session.state_for("cli") is State.UNAUTHORIZED
+
+    def test_quotas_are_counted_per_client(self):
+        policy = LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=2, max_secrets_per_minute=99))
+        session = DaemonSession(policy=policy)
+        session.adopt(_FakeAccountService())
+        for name in ("raycast", "cli"):
+            session.authorize(name)
+        session.spend_secret("raycast")
+        session.spend_secret("raycast")
+        with pytest.raises(QuotaExceeded):
+            session.spend_secret("raycast")
+        session.spend_secret("cli")  # unaffected
+
+
+class TestQuota:
+    def test_an_authorisation_cannot_be_spent_without_limit(self):
+        """A time window alone bounds nothing: an open one permits draining every
+        item. The quota is what turns that into something loud."""
+        policy = LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=3, max_secrets_per_minute=99))
+        session = DaemonSession(policy=policy)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        for _ in range(3):
+            session.spend_secret("cli")
+        with pytest.raises(QuotaExceeded, match="authenticate again"):
+            session.spend_secret("cli")
+
+    def test_the_rate_limit_bites_before_the_total(self):
+        clock = FakeClock()
+        policy = LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=99, max_secrets_per_minute=2))
+        session = DaemonSession(policy=policy, clock=clock)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        session.spend_secret("cli")
+        session.spend_secret("cli")
+        with pytest.raises(QuotaExceeded, match="in a minute"):
+            session.spend_secret("cli")
+
+    def test_the_rate_limit_recovers_with_time(self):
+        clock = FakeClock()
+        policy = LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=99, max_secrets_per_minute=1))
+        session = DaemonSession(policy=policy, clock=clock)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        session.spend_secret("cli")
+        clock.advance(61)
+        session.spend_secret("cli")
+
+    def test_reauthorising_restores_the_budget(self):
+        """Proving presence again is what buys the next allowance."""
+        policy = LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=1, max_secrets_per_minute=99))
+        session = DaemonSession(policy=policy)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        session.spend_secret("cli")
+        with pytest.raises(QuotaExceeded):
+            session.spend_secret("cli")
+        session.authorize("cli")
+        session.spend_secret("cli")
+
+    def test_status_reports_what_is_left(self):
+        policy = LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=5))
+        session = DaemonSession(policy=policy)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        session.spend_secret("cli")
+        assert session.describe("cli")["secrets_remaining"] == 4
+
+
+class TestPeerRegistry:
+    def test_enrolling_returns_a_token_that_identifies_its_client(self, tmp_path):
+        registry = PeerRegistry(tmp_path / "clients.json")
+        token = registry.enroll("raycast")
+        assert registry.identify(token) == "raycast"
+
+    def test_only_the_hash_is_stored(self, tmp_path):
+        """Losing the file must mean re-enrolling, not leaking."""
+        path = tmp_path / "clients.json"
+        registry = PeerRegistry(path)
+        token = registry.enroll("raycast")
+        assert token not in path.read_text()
+
+    def test_the_file_is_not_world_readable(self, tmp_path):
+        path = tmp_path / "clients.json"
+        PeerRegistry(path).enroll("raycast")
+        assert path.stat().st_mode & 0o077 == 0
+
+    def test_an_unknown_token_identifies_nobody(self, tmp_path):
+        registry = PeerRegistry(tmp_path / "clients.json")
+        registry.enroll("raycast")
+        assert registry.identify("not-a-real-token") is None
+        assert registry.identify(None) is None
+        assert registry.identify("") is None
+
+    def test_revoking_ends_access(self, tmp_path):
+        registry = PeerRegistry(tmp_path / "clients.json")
+        token = registry.enroll("raycast")
+        assert registry.revoke("raycast") is True
+        assert registry.identify(token) is None
+
+    def test_clients_are_independent(self, tmp_path):
+        registry = PeerRegistry(tmp_path / "clients.json")
+        first = registry.enroll("raycast")
+        second = registry.enroll("cli")
+        assert registry.identify(first) == "raycast"
+        assert registry.identify(second) == "cli"
+
+
+class TestAuditLog:
+    def test_a_read_is_recorded(self, tmp_path):
+        log = AuditLog(tmp_path / "audit.log")
+        log.record(client="raycast", action="get", item_uuid="abc", field="password")
+        entries = log.tail()
+        assert entries[-1]["item"] == "abc"
+        assert entries[-1]["client"] == "raycast"
+
+    def test_the_value_is_never_written(self, tmp_path):
+        """The log answers 'what was read', not 'what was it'."""
+        path = tmp_path / "audit.log"
+        log = AuditLog(path)
+        log.record(client="raycast", action="get", item_uuid="abc", field="password")
+        assert "password" in path.read_text()  # the field name is fine
+        entry = json.loads(path.read_text().strip())
+        assert "value" not in entry
+        assert set(entry) == {"at", "client", "action", "item", "account", "field", "outcome"}
+
+    def test_the_file_is_not_world_readable(self, tmp_path):
+        path = tmp_path / "audit.log"
+        AuditLog(path).record(client="c", action="get", item_uuid="a")
+        assert path.stat().st_mode & 0o077 == 0
+
+    def test_it_does_not_grow_without_bound(self, tmp_path):
+        from onepassword_local_search.daemon.audit import MAX_LINES
+
+        log = AuditLog(tmp_path / "audit.log")
+        for index in range(MAX_LINES + 50):
+            log.record(client="c", action="get", item_uuid=f"item-{index}")
+        assert len(log.tail(MAX_LINES + 100)) <= MAX_LINES
+
+    def test_a_failure_to_log_never_breaks_the_read(self, tmp_path):
+        """An unwritable log must not take the daemon down with it."""
+        unwritable = tmp_path / "nope" / "audit.log"
+        unwritable.parent.mkdir()
+        unwritable.parent.chmod(0o500)
+        try:
+            AuditLog(unwritable).record(client="c", action="get", item_uuid="a")
+        finally:
+            unwritable.parent.chmod(0o700)
+
+
+class _FakeAccountService:
+    """Just enough to look unlocked to the session."""
+
+    def __init__(self) -> None:
+        self.decryptors = {"account": object()}
+
+    def lock(self) -> None:
+        self.decryptors = {}

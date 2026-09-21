@@ -36,6 +36,17 @@ class CliSimple:
 
         action_version = subparsers.add_parser('version')
 
+        action_unlock = subparsers.add_parser('unlock', help='derive the keys and keep them in the daemon')
+        action_lock = subparsers.add_parser('lock', help='discard the keys the daemon holds')
+        action_status = subparsers.add_parser('status', help='what the daemon currently holds')
+
+        action_daemon = subparsers.add_parser('daemon', help='run or install the local daemon')
+        action_daemon.add_argument('subcommand', choices=['run', 'install', 'uninstall'])
+
+        action_client = subparsers.add_parser('client', help='manage the clients allowed to connect')
+        action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke'])
+        action_client.add_argument('--name', help='client name, e.g. raycast')
+
         action_update_mapping = subparsers.add_parser('mapping', help='operations on uuid mapping')
         action_update_mapping.add_argument('subcommand', help='update or list', choices=['list', 'update'])
         action_update_mapping.add_argument('--use-lastpass-uuid', help='list using lastpass uuid', nargs='?', default=False, const=True)
@@ -56,6 +67,11 @@ class CliSimple:
         try:
             if self.args.command is None or self.args.command == 'version':
                 return self.version()
+            # These talk to the daemon, or manage it. None of them needs a
+            # decryption stack of their own, and building one would prompt for a
+            # master password the command has no use for.
+            if self.args.command in ('unlock', 'lock', 'status', 'daemon', 'client'):
+                return getattr(self, self.args.command)()
             custom_uuid_mapping = None
             if hasattr(self.args, 'use_custom_uuid') and self.args.use_custom_uuid:
                 custom_uuid_mapping = 'UUID'
@@ -84,6 +100,91 @@ class CliSimple:
 
     def mapping(self):
         return self.onePassword.mapping(self.args.subcommand, self.args.use_lastpass_uuid, self.args.verbose)
+
+    # -- daemon ------------------------------------------------------------
+
+    def _client(self):
+        from onepassword_local_search.daemon.client import DaemonClient
+
+        return DaemonClient()
+
+    def unlock(self):
+        from onepassword_local_search.daemon.client import DaemonFailure, DaemonUnavailable, UNLOCK_TIMEOUT_S
+
+        try:
+            result = self._client().request('unlock', timeout=UNLOCK_TIMEOUT_S)
+        except DaemonUnavailable as exc:
+            raise ManagedException(
+                f'{exc}\nStart it with: op-local daemon run'
+            )
+        except DaemonFailure as exc:
+            raise ManagedException(f'{exc.code}: {exc.message}')
+        for account in result['accounts']:
+            mark = 'ok  ' if account['status'] == 'unlocked' else 'FAIL'
+            detail = '' if account['status'] == 'unlocked' else f"  ({account['status']}: {account['detail']})"
+            print(f"{mark} {account['email']}{detail}")
+
+    def lock(self):
+        from onepassword_local_search.daemon.client import DaemonUnavailable
+
+        try:
+            self._client().request('lock')
+            print('locked')
+        except DaemonUnavailable:
+            print('no daemon running; nothing to lock')
+
+    def status(self):
+        from onepassword_local_search.daemon.client import DaemonUnavailable
+
+        try:
+            status = self._client().request('status')
+        except DaemonUnavailable as exc:
+            print(f'daemon: not running ({exc})')
+            sys.exit(1)
+        print(f"state          : {status['state']}")
+        print(f"biometry       : {status['biometry']}"
+              f"{'' if status['biometry_usable'] else '  (degraded: master password required)'}")
+        if status.get('idle_expires_in') is not None:
+            print(f"idle expires in: {int(status['idle_expires_in'])}s")
+        if status.get('hard_expires_in') is not None:
+            print(f"keys discarded in: {int(status['hard_expires_in'] / 60)}min")
+        print(f"secrets left   : {status['secrets_remaining']} of this authorisation")
+        for account in status['accounts']:
+            mark = 'unlocked' if account['unlocked'] else 'locked  '
+            print(f"  {mark}  {account['email']}")
+
+    def daemon(self):
+        if self.args.subcommand == 'run':
+            from onepassword_local_search.daemon.server import run
+
+            sys.exit(run())
+        from onepassword_local_search.macos import launchd
+
+        if self.args.subcommand == 'install':
+            path = launchd.install()
+            print(f'installed and loaded: {path}')
+        else:
+            launchd.uninstall()
+            print('uninstalled')
+
+    def client(self):
+        from onepassword_local_search.daemon import paths
+        from onepassword_local_search.daemon.peers import PeerRegistry
+
+        registry = PeerRegistry(paths.clients_path())
+        if self.args.subcommand == 'enroll':
+            if not self.args.name:
+                raise ManagedException('--name is required')
+            token = registry.enroll(self.args.name)
+            print(f'Enrolled {self.args.name}. Paste this token into the client; '
+                  f'it is shown once and cannot be recovered:\n\n  {token}\n')
+        elif self.args.subcommand == 'revoke':
+            if not self.args.name:
+                raise ManagedException('--name is required')
+            print('revoked' if registry.revoke(self.args.name) else 'no such client')
+        else:
+            for entry in registry.list_clients():
+                print(f"{entry.name}\t{entry.created_at or ''}")
 
     def version(self):
         return OnePassword.version()

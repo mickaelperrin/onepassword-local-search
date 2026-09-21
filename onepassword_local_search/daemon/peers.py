@@ -1,0 +1,115 @@
+"""Which clients may talk to the daemon, and how one proves it is itself.
+
+Socket permissions restrict access to the user, never to an application. Two
+controls narrow it further, and neither is sufficient alone:
+
+**A code signing requirement on the connecting process** says the peer is
+Raycast rather than a shell script. That is verified from the peer's *audit
+token*, never from its pid: a pid can be recycled between the connect and the
+check, and that race is a vulnerability class several macOS applications have
+shipped. (Implemented once the peer-identity spike settles what Raycast's worker
+is actually signed as -- until then, enrolment carries the whole weight.)
+
+**A bearer token, held in the extension's own preferences**, says it is *this*
+extension. That distinction cannot come from code signing, because every Raycast
+extension runs under Raycast's identity; what separates them is that Raycast
+isolates preference storage per extension, so one extension cannot read another's.
+
+Only the token's hash is stored. Losing the file means re-enrolling, not leaking.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+
+TOKEN_BYTES = 32
+
+
+@dataclass
+class Client:
+    name: str
+    token_hash: str
+    requirement: str | None = None  # code signing requirement, once measured
+    created_at: str | None = None
+
+
+class PeerRegistry:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def _load(self) -> dict[str, Client]:
+        try:
+            payload = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return {
+            name: Client(name=name, **{k: v for k, v in entry.items() if k != "name"})
+            for name, entry in payload.items()
+        }
+
+    def _save(self, clients: dict[str, Client]) -> None:
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        payload = {
+            name: {
+                "token_hash": client.token_hash,
+                "requirement": client.requirement,
+                "created_at": client.created_at,
+            }
+            for name, client in clients.items()
+        }
+        self.path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+        os.chmod(self.path, 0o600)
+
+    @staticmethod
+    def _hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def enroll(self, name: str, requirement: str | None = None) -> str:
+        """Mint a token for a client. Returned once and never recoverable."""
+        import time
+
+        token = secrets.token_urlsafe(TOKEN_BYTES)
+        clients = self._load()
+        clients[name] = Client(
+            name=name,
+            token_hash=self._hash(token),
+            requirement=requirement,
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        )
+        self._save(clients)
+        return token
+
+    def revoke(self, name: str) -> bool:
+        clients = self._load()
+        if name not in clients:
+            return False
+        del clients[name]
+        self._save(clients)
+        return True
+
+    def list_clients(self) -> list[Client]:
+        return sorted(self._load().values(), key=lambda c: c.name)
+
+    def identify(self, token: str | None) -> str | None:
+        """Return the client name a token belongs to, in constant time.
+
+        Compared against every enrolled hash without short-circuiting, so the
+        time taken does not reveal how far a guess got.
+        """
+        if not token:
+            return None
+        candidate = self._hash(token)
+        matched: str | None = None
+        for name, client in self._load().items():
+            if hmac.compare_digest(candidate, client.token_hash):
+                matched = name
+        return matched
+
+    def is_empty(self) -> bool:
+        return not self._load()

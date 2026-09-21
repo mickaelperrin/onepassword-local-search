@@ -1,0 +1,430 @@
+"""What the daemon does, independent of how it is spoken to.
+
+Kept apart from the socket so the policy -- who may ask, how often, what gets
+logged -- can be tested without a server, and so a future transport does not have
+to reimplement any of it.
+
+Two shapes of request exist and they are treated very differently. Listing and
+searching read *overviews*: titles, URLs, tags, nothing secret, all decrypted once
+at unlock and held in memory. Reading a field reads *details*, which is where the
+passwords are; those are decrypted one item at a time, on demand, and each one
+spends quota and leaves an audit line. That asymmetry is what keeps thousands of
+passwords out of the process even while the list is instant.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable
+
+from onepassword_local_search.daemon import paths
+from onepassword_local_search.daemon.audit import AuditLog
+from onepassword_local_search.daemon.peers import PeerRegistry
+from onepassword_local_search.daemon.protocol import (
+    Command,
+    ErrorCode,
+    NO_KEYS_REQUIRED,
+    NON_REFRESHING,
+    SECRET_BEARING,
+    Request,
+)
+from onepassword_local_search.daemon.session import DaemonSession, QuotaExceeded, State
+from onepassword_local_search.exceptions.ManagedException import ManagedException
+from onepassword_local_search.macos.biometrics import Biometrics
+from onepassword_local_search.macos.prompt import PromptCancelled, ask_password
+from onepassword_local_search.models.Item import Item
+from onepassword_local_search.models.categories import category_name
+from onepassword_local_search.services.AccountService import AccountService
+from onepassword_local_search.services.ConfigFileService import ConfigFileService
+from onepassword_local_search.services.StorageService import (
+    StorageService,
+    UnsupportedSchemaError,
+)
+from onepassword_local_search.__version__ import __version__
+
+
+class DaemonError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class DaemonService:
+    def __init__(
+        self,
+        storage: StorageService | None = None,
+        config: ConfigFileService | None = None,
+        session: DaemonSession | None = None,
+        peers: PeerRegistry | None = None,
+        audit: AuditLog | None = None,
+        biometrics: Biometrics | None = None,
+        password_prompt: Callable[[str], str] | None = None,
+    ) -> None:
+        self.storage = storage or StorageService()
+        self.config = config or ConfigFileService()
+        self.session = session or DaemonSession()
+        self.peers = peers or PeerRegistry(paths.clients_path())
+        self.audit = audit or AuditLog(paths.audit_path())
+        self.biometrics = biometrics or Biometrics()
+        self.password_prompt = password_prompt or ask_password
+        self._overviews: dict[str, Item] = {}
+        self._overview_fingerprint: tuple | None = None
+
+    # -- dispatch ------------------------------------------------------------
+
+    def handle(self, request: Request, client_name: str) -> Any:
+        handler = getattr(self, f"_cmd_{request.cmd}", None)
+        if handler is None:
+            raise DaemonError(ErrorCode.BAD_REQUEST, f"unknown command {request.cmd!r}")
+
+        if request.cmd not in NO_KEYS_REQUIRED:
+            self._require_authorization(client_name)
+        if request.cmd not in NON_REFRESHING:
+            self.session.touch(client_name)
+
+        return handler(request.params, client_name)
+
+    def _require_authorization(self, client_name: str) -> None:
+        state = self.session.state_for(client_name)
+        if state is State.LOCKED:
+            raise DaemonError(
+                ErrorCode.LOCKED,
+                "the daemon holds no keys; unlock it with a master password",
+            )
+        if state is State.AUTHORIZED:
+            return
+
+        # Keys are held; only presence has lapsed. This is the cheap path: about
+        # a second of Touch ID, no master password.
+        verdict = self.biometrics.authenticate("authorise op-local to read your 1Password items")
+        if not verdict.ok:
+            if not self.biometrics.usable:
+                raise DaemonError(
+                    ErrorCode.BIOMETRY_UNAVAILABLE,
+                    "no biometric route is available; lock and unlock with the master password",
+                )
+            raise DaemonError(ErrorCode.UNAUTHORIZED, verdict.detail or "authentication refused")
+        self.session.authorize(client_name)
+
+    # -- commands ------------------------------------------------------------
+
+    def _cmd_ping(self, params: dict, client_name: str) -> dict:
+        return {"pong": True, "version": __version__}
+
+    def _cmd_status(self, params: dict, client_name: str) -> dict:
+        described = self.session.describe(client_name)
+        accounts = []
+        try:
+            for account in self.storage.get_accounts():
+                accounts.append(
+                    {
+                        "account_uuid": account["account_uuid"],
+                        "email": account.get("user_email"),
+                        "unlocked": bool(
+                            self.session.account_service
+                            and account["account_uuid"]
+                            in self.session.account_service.decryptors
+                        ),
+                    }
+                )
+        except ManagedException:
+            pass
+        return {
+            **described,
+            "client": client_name,
+            "accounts": accounts,
+            "biometry": self.biometrics.strategy_name,
+            "biometry_usable": self.biometrics.usable,
+            "generation": self._generation(),
+            "version": __version__,
+        }
+
+    def _cmd_unlock(self, params: dict, client_name: str) -> dict:
+        """Ask for what is missing, in the right order.
+
+        Biometry first: it is cheap, and refusing there costs the user nothing.
+        Only then the master password, once per account -- they are not assumed
+        to share one, because on the machine this was built for they do not.
+        """
+        if self.biometrics.usable:
+            verdict = self.biometrics.authenticate("unlock op-local")
+            if not verdict.ok:
+                raise DaemonError(ErrorCode.BIOMETRY_FAILED, verdict.detail or "refused")
+
+        try:
+            self.storage.assert_schema()
+        except UnsupportedSchemaError as exc:
+            raise DaemonError(ErrorCode.UNSUPPORTED_SCHEMA, str(exc)) from exc
+
+        accounts = AccountService(self.storage, self.config, password_provider=self._ask)
+        wanted = params.get("accounts")
+        try:
+            results = accounts.unlock_interactively(wanted)
+        except PromptCancelled as exc:
+            raise DaemonError(ErrorCode.LOCKED, str(exc)) from exc
+
+        if any(r.ok for r in results):
+            self.session.adopt(accounts)
+            self.session.authorize(client_name)
+            self._invalidate_overviews()
+
+        return {
+            "accounts": [
+                {
+                    "account_uuid": r.account_uuid,
+                    "email": r.email,
+                    "status": r.status,
+                    "detail": r.detail,
+                    "vaults_opened": r.vaults_opened,
+                    "vaults_skipped": len(r.vaults_skipped),
+                }
+                for r in results
+            ]
+        }
+
+    def _ask(self, email: str) -> str:
+        return self.password_prompt(email)
+
+    def _cmd_lock(self, params: dict, client_name: str) -> dict:
+        self.session.lock()
+        self._invalidate_overviews()
+        return {"locked": True}
+
+    def _cmd_accounts(self, params: dict, client_name: str) -> list[dict]:
+        service = self.session.account_service
+        return [
+            {
+                "account_uuid": account["account_uuid"],
+                "email": account.get("user_email"),
+                "user_uuid": account.get("user_uuid"),
+                "unlocked": bool(service and account["account_uuid"] in service.decryptors),
+            }
+            for account in self.storage.get_accounts()
+        ]
+
+    def _cmd_vaults(self, params: dict, client_name: str) -> list[dict]:
+        service = self._account_service()
+        wanted = params.get("account_uuids")
+        vaults = []
+        for vault in self.storage.get_vaults():
+            account_uuid = vault["account_uuid"]
+            if wanted and account_uuid not in wanted:
+                continue
+            if account_uuid not in service.decryptors:
+                continue
+            decryptor = service.decryptors[account_uuid]
+            if not decryptor.keyring.has(f"vault:{vault['vault_uuid']}"):
+                continue
+            name = None
+            attrs = vault.get("enc_attrs")
+            if attrs:
+                try:
+                    name = decryptor.keyring.decrypt_json(attrs).get("name")
+                except Exception:
+                    name = None
+            vaults.append(
+                {
+                    "id": vault["vault_uuid"],
+                    "name": name or vault["vault_uuid"],
+                    "account_uuid": account_uuid,
+                    "type": vault.get("vault_type"),
+                }
+            )
+        return sorted(vaults, key=lambda v: (v["name"] or "").lower())
+
+    def _cmd_items(self, params: dict, client_name: str) -> dict:
+        service = self._account_service()
+        wanted = params.get("account_uuids")
+        vault_filter = params.get("vault_uuid")
+
+        self._ensure_overviews()
+        items = []
+        skipped: set[str] = set()
+        for item in self._overviews.values():
+            if wanted and item.accountUuid not in wanted:
+                continue
+            if vault_filter and item.vaultId != vault_filter:
+                continue
+            items.append(self._as_list_item(item, service))
+
+        return {
+            "items": items,
+            # Non-empty means the answer is partial and the caller must fall back
+            # rather than believe a short list. A silently truncated list reads to
+            # the user as "half my passwords disappeared".
+            "skipped_vaults": sorted(skipped | self._unreadable_vaults(service)),
+            "generation": self._generation(),
+        }
+
+    def _cmd_get(self, params: dict, client_name: str) -> dict:
+        item_uuid = params.get("item_uuid")
+        if not item_uuid:
+            raise DaemonError(ErrorCode.BAD_REQUEST, "item_uuid is required")
+        field = params.get("field")
+        item = self._load_item(item_uuid, params.get("account_uuid"))
+
+        if not field:
+            # No field named: hand back metadata only. Details stay shut, so this
+            # costs neither quota nor an audit line.
+            service = self._account_service()
+            service.get_decryptor(item.vaultId).decrypt_item(item, part="overview")
+            return {"item": self._as_list_item(item, service)}
+
+        self._spend(client_name)
+        service = self._account_service()
+        service.get_decryptor(item.vaultId).decrypt_item(item, part="full")
+        try:
+            value = item.get(field, strict=True, output=False)
+        except ManagedException as exc:
+            self._log(client_name, Command.GET, item, field, "not_found")
+            raise DaemonError(ErrorCode.NOT_FOUND, str(exc)) from exc
+        self._log(client_name, Command.GET, item, field, "ok")
+        return {"value": value}
+
+    def _cmd_totp(self, params: dict, client_name: str) -> dict:
+        item_uuid = params.get("item_uuid")
+        if not item_uuid:
+            raise DaemonError(ErrorCode.BAD_REQUEST, "item_uuid is required")
+        item = self._load_item(item_uuid, params.get("account_uuid"))
+
+        self._spend(client_name)
+        service = self._account_service()
+        service.get_decryptor(item.vaultId).decrypt_item(item, part="full")
+        try:
+            code = item.get_totp()
+        except ManagedException as exc:
+            self._log(client_name, Command.TOTP, item, "totp", "not_found")
+            raise DaemonError(ErrorCode.NOT_FOUND, str(exc)) from exc
+        self._log(client_name, Command.TOTP, item, "totp", "ok")
+        return {"code": code, "seconds_remaining": 30 - int(time.time()) % 30}
+
+    # -- helpers -------------------------------------------------------------
+
+    def _account_service(self) -> AccountService:
+        service = self.session.account_service
+        if service is None:
+            raise DaemonError(ErrorCode.LOCKED, "the daemon holds no keys")
+        return service
+
+    def _spend(self, client_name: str) -> None:
+        try:
+            self.session.spend_secret(client_name)
+        except QuotaExceeded as exc:
+            # Force presence again rather than merely refusing: the point is that
+            # a bulk read cannot continue quietly.
+            self.session.client(client_name).deauthorize()
+            raise DaemonError(ErrorCode.QUOTA_EXCEEDED, str(exc)) from exc
+
+    def _log(self, client_name: str, action: str, item: Item, field: str | None, outcome: str) -> None:
+        self.audit.record(
+            client=client_name,
+            action=action,
+            item_uuid=item.uuid,
+            field=field,
+            account_uuid=item.accountUuid,
+            outcome=outcome,
+        )
+
+    def _load_item(self, item_uuid: str, account_uuid: str | None) -> Item:
+        row = self.storage.get_item(item_uuid, account_uuid)
+        if row is None:
+            raise DaemonError(ErrorCode.NOT_FOUND, f"no item with uuid {item_uuid}")
+        item = Item(row)
+        service = self._account_service()
+        if not service.can_decrypt(item):
+            raise DaemonError(
+                ErrorCode.NOT_FOUND,
+                f"item {item_uuid} lives in a vault this daemon has not unlocked",
+            )
+        return item
+
+    def _generation(self) -> str:
+        try:
+            return "-".join(str(part) for part in self.storage.fingerprint())
+        except Exception:
+            return "unknown"
+
+    def _invalidate_overviews(self) -> None:
+        self._overviews = {}
+        self._overview_fingerprint = None
+
+    def _ensure_overviews(self) -> None:
+        """Decrypt every readable overview once, and again when the database moves.
+
+        1Password writes to the database constantly, so a cache that never
+        expired would quietly serve a stale list. `data_version` changes on any
+        other connection's commit, which is what makes this cheap to check.
+        """
+        service = self._account_service()
+        fingerprint = self.storage.fingerprint()
+        if self._overviews and fingerprint == self._overview_fingerprint:
+            return
+
+        overviews: dict[str, Item] = {}
+        for row in self.storage.iter_items(account_uuids=service.unlocked_accounts):
+            item = Item(row)
+            if not service.can_decrypt(item):
+                continue
+            try:
+                service.get_decryptor(item.vaultId).decrypt_item(item, part="overview")
+            except ManagedException:
+                continue
+            overviews[item.uuid] = item
+        self._overviews = overviews
+        self._overview_fingerprint = fingerprint
+
+    def _unreadable_vaults(self, service: AccountService) -> set[str]:
+        unreadable = set()
+        for vault in self.storage.get_vaults():
+            account_uuid = vault["account_uuid"]
+            if account_uuid not in service.decryptors:
+                continue
+            if not service.decryptors[account_uuid].keyring.has(f"vault:{vault['vault_uuid']}"):
+                unreadable.add(vault["vault_uuid"])
+        return unreadable
+
+    def _as_list_item(self, item: Item, service: AccountService) -> dict:
+        """Shaped like the extension's `ListItem`, field for field."""
+        overview = item.overview or {}
+        urls = []
+        primary = overview.get("url")
+        if primary:
+            urls.append({"href": primary, "primary": True})
+        for extra in overview.get("URLs") or []:
+            href = extra.get("u") if isinstance(extra, dict) else None
+            if href and href != primary:
+                urls.append({"href": href, "primary": False})
+
+        vault_name = self._vault_name(item, service)
+        return {
+            "id": item.uuid,
+            "title": overview.get("title"),
+            "additional_information": overview.get("ainfo"),
+            "category": category_name(item.categoryUuid),
+            "favorite": bool(item.isFavorite),
+            "tags": overview.get("tags") or [],
+            "urls": urls,
+            "vault": {"id": item.vaultId, "name": vault_name},
+            "account_uuid": item.accountUuid,
+        }
+
+    def _vault_name(self, item: Item, service: AccountService) -> str:
+        cached = getattr(self, "_vault_names", None)
+        if cached is None or self._vault_names_fingerprint != self._overview_fingerprint:
+            cached = {}
+            for vault in self.storage.get_vaults():
+                account_uuid = vault["account_uuid"]
+                if account_uuid not in service.decryptors:
+                    continue
+                decryptor = service.decryptors[account_uuid]
+                attrs = vault.get("enc_attrs")
+                if not attrs or not decryptor.keyring.has(f"vault:{vault['vault_uuid']}"):
+                    continue
+                try:
+                    cached[vault["vault_uuid"]] = decryptor.keyring.decrypt_json(attrs).get("name")
+                except Exception:
+                    continue
+            self._vault_names = cached
+            self._vault_names_fingerprint = self._overview_fingerprint
+        return cached.get(item.vaultId) or item.vaultId
