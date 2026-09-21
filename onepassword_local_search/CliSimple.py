@@ -43,9 +43,11 @@ class CliSimple:
 
         self.args = parser.parse_args(args[1:])
 
-        if self.args.disable_session_caching:
-            from onepassword_local_search.services.CryptoService import CryptoService
-            CryptoService.cleanup_sessions_cache()
+        # `--disable-session-caching` used to erase the copies this tool made of
+        # `op`'s session files. There are no session files any more: keys are
+        # derived from the master password, so there is nothing to cache and
+        # nothing to clear. The flag is accepted and ignored so that existing
+        # invocations keep working.
 
         if self.args.command is None:
             parser.print_help()

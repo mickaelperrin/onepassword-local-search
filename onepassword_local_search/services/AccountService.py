@@ -1,102 +1,116 @@
-from onepassword_local_search.services.StorageService import StorageService
-from onepassword_local_search.services.ConfigFileService import ConfigFileService
-from onepassword_local_search.services.CryptoService import CryptoService
-from onepassword_local_search.services.SecondaryCryptoService import SecondaryCryptoService
+"""Routes an item to the account that can decrypt it.
+
+Rewritten around `account_uuid`. The previous version keyed accounts on an integer
+`id` column that the 1Password 8.12 schema removed, and it hard-coded
+`account['id'] == 1` to pick a "main" account whose session the others borrowed
+their keys through. Both ideas are gone: the id no longer exists, and each account
+carries its own root keyset, so there is no main account to be secondary to.
+
+`SecondaryCryptoService` disappears with that distinction -- it was a near-copy of
+its parent whose only real difference was a typo.
+"""
+
+from __future__ import annotations
+
+from typing import Callable, Iterable
+
 from onepassword_local_search.exceptions.ManagedException import ManagedException
-from sys import stderr
-from os import environ as os_environ
+from onepassword_local_search.models.Item import Item
+from onepassword_local_search.services.ConfigFileService import ConfigFileService
+from onepassword_local_search.services.DecryptService import DecryptService
+from onepassword_local_search.services.StorageService import StorageService
+from onepassword_local_search.services.UnlockService import AccountUnlockResult, UnlockService
+
+#: Asked for a master password, given an account's e-mail address.
+PasswordProvider = Callable[[str], str]
 
 
 class AccountService:
+    """Holds the unlocked accounts and knows which one owns which vault."""
 
-    accounts: []
-    existing_accounts: []
-    available_vaults: []
-    available_vaults_id: []
-    disable_session_caching: bool
-    storageService: StorageService
-    configFileService: ConfigFileService
-    cryptoServices: {} = {}
+    def __init__(
+        self,
+        storage: StorageService,
+        config: ConfigFileService,
+        password_provider: PasswordProvider | None = None,
+    ) -> None:
+        self.storage = storage
+        self.config = config
+        self.unlockService = UnlockService(storage, config)
+        self.password_provider = password_provider
+        self.decryptors: dict[str, DecryptService] = {}
+        self._vault_owner: dict[str, str] = {}
 
-    def __init__(self, storage_service: StorageService, config_file_service: ConfigFileService, disable_session_caching=False):
-        self.storageService = storage_service
-        self.configFileService = config_file_service
-        self.disable_session_caching = disable_session_caching
-        self.init()
+    # -- unlocking -----------------------------------------------------------
 
-    def init(self):
-        self.existing_accounts = self.configFileService.get_accounts()
-        self.accounts = self.get_available_accounts()
-        self.available_vaults = self.get_available_vaults()
-        self.available_vaults_id = self.get_available_vaults_id()
-
-    def get_available_accounts(self):
-        accounts = []
-        for account in self.existing_accounts:
-            if not 'accountUUID' in account.keys() or not os_environ.get('OP_SESSION_' + account['userUUID']):
-                continue
-            account_id = self.storageService.get_account_id_from_account_uuid(
-                self.configFileService.get_account_uuid_from_user_uuid(account['userUUID'])
+    def adopt(self, result: AccountUnlockResult) -> None:
+        """Take ownership of an already-unlocked account."""
+        if not result.ok or result.keyring is None:
+            raise ManagedException(
+                f"account {result.account_uuid} is not unlocked: {result.detail}"
             )
-            if account_id:
-                account['id'] = account_id
-                accounts.append(account)
-        return accounts
+        self.decryptors[result.account_uuid] = DecryptService(
+            result.keyring, result.account_uuid
+        )
+        for vault in self.storage.get_vaults(result.account_uuid):
+            self._vault_owner[vault["vault_uuid"]] = result.account_uuid
 
-    def get_available_accounts_id(self):
-        return [str(account['id']) for account in self.accounts]
+    def unlock_interactively(self, account_uuids: Iterable[str] | None = None) -> list[AccountUnlockResult]:
+        """Ask for a password per account, since they need not share one.
 
-    def get_available_vaults(self):
-        return self.storageService.get_vaults_owned_by_accounts(self.get_available_accounts_id())
+        Accounts are asked for individually rather than once globally: on the
+        machine this was built for, the two accounts have different master
+        passwords, so one prompt would silently fail half the work.
+        """
+        if self.password_provider is None:
+            raise ManagedException("no password provider configured")
 
-    def get_available_vaults_id(self):
-        if self.available_vaults and len(self.available_vaults) > 0:
-            return [vault['id'] for vault in self.available_vaults]
-        return []
+        targets = (
+            list(account_uuids)
+            if account_uuids is not None
+            else [a["account_uuid"] for a in self.unlockService.candidate_accounts()]
+        )
 
-    def set_crypto_services(self):
-        services = {}
-        not_logged_accounts = []
-        try:
-            for account in self.accounts:
-                if self.is_main_account(account):
-                    crypto_class = CryptoService
-                else:
-                    crypto_class = SecondaryCryptoService
-                try:
-                    services[account['id']] = crypto_class(self.storageService, self.configFileService, account['id'])
-                except Exception:
-                    not_logged_accounts.append(account)
-                    pass
-            if len(not_logged_accounts) > 0:
-                raise ManagedException('Not authenticated')
-        except Exception:
-            for account in not_logged_accounts:
-                if account['shorthand'] == 'my':
-                    over = 'your personal account'
-                else:
-                    over = 'the team %s' % account['shorthand']
-                print('You are not authenticated over "%s"' % over, file=stderr)
-            raise
-        return services
+        results = []
+        for account_uuid in targets:
+            account = self.storage.get_account(account_uuid) or {}
+            password = self.password_provider(account.get("user_email", account_uuid))
+            result = self.unlockService.unlock_account(account_uuid, password)
+            del password
+            if result.ok:
+                self.adopt(result)
+            results.append(result)
+        return results
 
-    def get_main_crypto_service(self):
-        return self.cryptoServices['1']
+    # -- routing -------------------------------------------------------------
 
-    def get_decryptor(self, vaultId):
-        if self.cryptoServices == {}:
-            self.cryptoServices = self.set_crypto_services()
-        for vault in self.available_vaults:
-            if vaultId == vault['id']:
-                account_id = vault['account_id']
-                break
-        else:
-            raise ManagedException('Unable to find proper decryptor for vault %s' % vaultId)
+    @property
+    def unlocked_accounts(self) -> list[str]:
+        return list(self.decryptors)
 
-        if account_id in self.cryptoServices.keys():
-            return self.cryptoServices[account_id]
-        else:
-            raise ManagedException('Unable to find proper decryptor for vault %s' % vaultId)
+    @property
+    def available_vaults(self) -> list[str]:
+        return [
+            vault_uuid
+            for vault_uuid, owner in self._vault_owner.items()
+            if self.decryptors[owner].keyring.has(f"vault:{vault_uuid}")
+        ]
 
-    def is_main_account(self, account):
-        return account['id'] == 1
+    def can_decrypt(self, item: Item) -> bool:
+        decryptor = self.decryptors.get(self._vault_owner.get(item.vaultId, ""))
+        return decryptor is not None and decryptor.can_decrypt(item)
+
+    def get_decryptor(self, vault_uuid: str) -> DecryptService:
+        owner = self._vault_owner.get(vault_uuid)
+        if owner is None or owner not in self.decryptors:
+            raise ManagedException(
+                f"no unlocked account owns vault {vault_uuid}. Unlock the account it "
+                f"belongs to, or check that it is shared with you."
+            )
+        return self.decryptors[owner]
+
+    def lock(self) -> None:
+        for decryptor in self.decryptors.values():
+            decryptor.keyring.wipe()
+        self.decryptors.clear()
+        self._vault_owner.clear()

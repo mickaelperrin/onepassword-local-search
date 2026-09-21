@@ -1,127 +1,186 @@
-from onepassword_local_search.services.StorageService import StorageService
-from onepassword_local_search.services.CryptoService import CryptoService
-from onepassword_local_search.models.Item import Item
-from onepassword_local_search.services.ConfigFileService import ConfigFileService
-from onepassword_local_search.services.AccountService import AccountService
+"""The façade: get an item, list items, maintain the uuid mapping.
+
+Signatures are preserved deliberately. `onepassword-tools` imports this class and
+calls `get(uuid, output=False)`, `get_items(search, op)` and `is_authenticated()`,
+so they are a contract even though everything underneath them has been rewritten.
+
+What changed under the hood: keys are derived from a master password rather than
+scavenged from an `op` session file, accounts are addressed by `account_uuid`
+rather than by an integer id the schema no longer has, and the uuid mapping lives
+in our own database instead of inside 1Password's.
+"""
+
+from __future__ import annotations
+
+from getpass import getpass
+
 from onepassword_local_search.exceptions.ManagedException import ManagedException
 from onepassword_local_search.lib.utils import SimpleFormatter
+from onepassword_local_search.models.Item import Item
+from onepassword_local_search.services.AccountService import AccountService
+from onepassword_local_search.services.ConfigFileService import ConfigFileService
+from onepassword_local_search.services.MappingStore import MappingStore
+from onepassword_local_search.services.StorageService import StorageService
+
+
+def _prompt_for_password(email: str) -> str:
+    return getpass(f"Master password for {email}: ")
 
 
 class OnePassword:
-
     storageService: StorageService
-    cryptoService: CryptoService
     configFileService: ConfigFileService
     accountService: AccountService
+    mappingStore: MappingStore
 
-    def __init__(self, custom_uuid_mapping=None, disable_session_caching=False):
-        self.storageService = StorageService(custom_uuid_mapping)
+    def __init__(
+        self,
+        custom_uuid_mapping=None,
+        disable_session_caching=False,  # kept for signature compatibility; unused
+        password_provider=None,
+        database_path=None,
+    ) -> None:
+        self.storageService = StorageService(database_path)
+        self.storageService.assert_schema()
         self.configFileService = ConfigFileService()
-        self.accountService = AccountService(self.storageService, self.configFileService, disable_session_caching=disable_session_caching)
-        if custom_uuid_mapping:
-            self._ensure_uuid_mapping_has_values()
+        self.accountService = AccountService(
+            self.storageService,
+            self.configFileService,
+            password_provider=password_provider or _prompt_for_password,
+        )
+        self.mappingStore = MappingStore()
+        self.custom_uuid_mapping = custom_uuid_mapping
 
-    def _ensure_uuid_mapping_has_values(self):
-        if not self.storageService.uuid_mapping_has_entries():
-            self.mapping_update()
+    # -- unlocking -----------------------------------------------------------
 
-    def can_decrypt(self, item):
-        return item.vaultId in self.accountService.available_vaults_id
+    def ensure_unlocked(self) -> None:
+        """Unlock every account that is not open yet.
+
+        Called lazily so that commands which need no keys -- `version`, `mapping
+        list` -- never provoke a password prompt.
+        """
+        if self.accountService.decryptors:
+            return
+        results = self.accountService.unlock_interactively()
+        if not any(r.ok for r in results):
+            details = "; ".join(f"{r.email or r.account_uuid}: {r.detail}" for r in results)
+            raise ManagedException(f"no account could be unlocked ({details})")
+
+    def is_authenticated(self, account_uuids=None) -> bool:
+        if account_uuids is None:
+            return bool(self.accountService.decryptors)
+        if isinstance(account_uuids, str):
+            account_uuids = [account_uuids]
+        return all(uuid_ in self.accountService.decryptors for uuid_ in account_uuids)
+
+    def lock(self) -> None:
+        self.accountService.lock()
+
+    # -- reads ---------------------------------------------------------------
+
+    def _resolve_uuid(self, uuid: str, custom_mapping=None) -> str:
+        """Map a custom or LastPass id onto a 1Password one, if it is one."""
+        mapped = self.mappingStore.lookup(uuid)
+        return mapped or uuid
 
     def get(self, uuid, field=None, custom_mapping=None, output=True):
-        encrypted_item = Item(self.storageService.get_item_by_uuid(uuid, custom_mapping))
-        if not self.can_decrypt(encrypted_item):
-            raise ManagedException('You are not connected to the required account to decrypt item: %s' % uuid)
+        self.ensure_unlocked()
+        row = self.storageService.get_item(self._resolve_uuid(uuid, custom_mapping))
+        if row is None:
+            raise ManagedException(f"No item found with uuid {uuid}")
+        encrypted_item = Item(row)
         decryptor = self.accountService.get_decryptor(encrypted_item.vaultId)
         item = decryptor.decrypt_item(encrypted_item)
         decrypted_field = item.get(field, output=output)
         if output:
-            print(decrypted_field, end='')
+            print(decrypted_field, end="")
         return decrypted_field
 
-    def _text_matches_filter(self, text, filter, filter_operator):
-        if filter is None:
+    @staticmethod
+    def _text_matches_filter(text, result_filter, filter_operator):
+        if result_filter is None:
             return True
-        if isinstance(filter, str) and filter in text:
-            return True
-        if isinstance(filter, list):
-            matches = []
-            for f in filter:
-                matches.append(f in text)
-            if filter_operator.lower() not in ('and', 'or'):
-                filter_operator = 'and'
-            if filter_operator.lower() == 'and' and False not in matches:
-                return True
-            if filter_operator.lower() == 'or' and True in matches:
-                return True
+        if isinstance(result_filter, str):
+            return result_filter in text
+        if isinstance(result_filter, list):
+            matches = [f in text for f in result_filter]
+            operator = filter_operator.lower() if filter_operator else "and"
+            if operator not in ("and", "or"):
+                operator = "and"
+            return all(matches) if operator == "and" else any(matches)
         return False
 
-    def get_items(self, result_fitler, filter_operator='AND'):
+    def get_items(self, result_fitler=None, filter_operator="AND"):
+        """Every readable item whose title matches.
+
+        Only overviews are decrypted here. Details hold the secrets, and listing
+        has no business touching them -- that is what keeps thousands of passwords
+        out of memory during a search.
+        """
+        self.ensure_unlocked()
         items = []
-        for item in self.storageService.list(self.accountService.get_available_accounts_id()):
-            encrypted_item = Item(item)
+        for row in self.storageService.iter_items(
+            account_uuids=self.accountService.unlocked_accounts
+        ):
+            encrypted_item = Item(row)
+            if not self.accountService.can_decrypt(encrypted_item):
+                continue
             decryptor = self.accountService.get_decryptor(encrypted_item.vaultId)
-            decrypted_item = decryptor.decrypt_item(encrypted_item)
-            if 'title' in decrypted_item.overview.keys() and self._text_matches_filter(decrypted_item.overview['title'], result_fitler, filter_operator):
-                items.append(decrypted_item)
+            item = decryptor.decrypt_item(encrypted_item, part="overview")
+            title = item.overview.get("title")
+            if title is None:
+                continue
+            if self._text_matches_filter(title, result_fitler, filter_operator):
+                items.append(item)
         return items
 
-    def list(self, result_format=None, result_fitler=None, filter_operator='AND', result_encoding=None):
-        list_format = result_format if result_format else '{uuid} {title}'
-        sf = SimpleFormatter(output_encoding=result_encoding)
+    def list(
+        self, result_format=None, result_fitler=None, filter_operator="AND", result_encoding=None
+    ):
+        list_format = result_format if result_format else "{uuid} {title}"
+        formatter = SimpleFormatter(output_encoding=result_encoding)
         for item in self.get_items(result_fitler, filter_operator):
-            print(sf.format(list_format, item).strip())
+            print(formatter.format(list_format, item).strip())
+
+    # -- uuid mapping --------------------------------------------------------
 
     def mapping(self, subcommand, use_lastpass_uuid=False, verbose=False):
-        self.storageService.checks_for_uuid_mapping()
-        if subcommand == 'list':
-            self.mapping_list(use_lastpass_uuid)
-        else:
-            return getattr(self, 'mapping_' + subcommand)(verbose)
+        if subcommand == "list":
+            return self.mapping_list(use_lastpass_uuid)
+        return getattr(self, "mapping_" + subcommand)(verbose)
 
     def mapping_update(self, verbose=False):
-        self.storageService.truncate_uuid_mapping_table()
-        for item in self.storageService.list(self.accountService.get_available_accounts_id()):
+        """Rebuild the custom-uuid index.
+
+        This is the one read path that must open details, since the custom ids
+        live in item fields. It writes to our own database -- version 1.x wrote
+        this table inside 1Password's.
+        """
+        self.ensure_unlocked()
+        entries = []
+        for row in self.storageService.iter_items(
+            account_uuids=self.accountService.unlocked_accounts
+        ):
+            encrypted_item = Item(row)
+            if not self.accountService.can_decrypt(encrypted_item):
+                continue
             if verbose:
-                print(item['uuid'])
-            encrypted_item = Item(item)
+                print(encrypted_item.uuid)
             decryptor = self.accountService.get_decryptor(encrypted_item.vaultId)
-            decrypted_item = decryptor.decrypt_item(encrypted_item)
-            custom_uuid = decrypted_item.get('UUID', strict=False)
-            lastpass_uuid = decrypted_item.get('LASTPASS_ID', strict=False)
+            item = decryptor.decrypt_item(encrypted_item)
+            custom_uuid = item.get("UUID", strict=False)
+            lastpass_uuid = item.get("LASTPASS_ID", strict=False)
             if custom_uuid:
-                self.storageService.add_uuid_mapping(custom_uuid=custom_uuid, op_uuid=decrypted_item.uuid,
-                                                     lpass_uuid=lastpass_uuid)
-        self.storageService.con.commit()
+                entries.append((item.uuid, custom_uuid, lastpass_uuid or None))
+        return self.mappingStore.rebuild(entries)
 
     def mapping_list(self, use_lastpass_uuid=False):
-        mapping_field_to_use = 'lpass_uuid' if use_lastpass_uuid else 'custom_uuid'
-        for item in self.storageService.list_mapping():
-            print("%s <-> %s" % (item['op_uuid'], item[mapping_field_to_use]))
+        column = "lpass_uuid" if use_lastpass_uuid else "custom_uuid"
+        for entry in self.mappingStore.list_all():
+            print("%s <-> %s" % (entry["op_uuid"], entry[column]))
 
     @staticmethod
     def version():
         from .__version__ import __version__
-        print('Version: ' + __version__)
 
-    def is_authenticated(self, account_uuids=None):
-        try:
-            if self.accountService.cryptoServices == {}:
-                self.accountService.cryptoServices = self.accountService.set_crypto_services()
-        except Exception:
-            pass
-        if account_uuids is None:
-            account_uuids = [self.configFileService.get_account_uuid_from_latest_signin()]
-        if isinstance(account_uuids, str):
-            account_uuids = [account_uuids]
-        for account_uuid in account_uuids:
-            account_id = self.storageService.get_account_id_from_account_uuid(account_uuid)
-            if account_id in self.accountService.cryptoServices.keys():
-                try:
-                    if not self.accountService.cryptoServices[account_id].is_authenticated():
-                        return False
-                except:
-                    return False
-            else:
-                return False
-        return True
+        print("Version: " + __version__)

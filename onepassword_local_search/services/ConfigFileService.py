@@ -13,19 +13,68 @@ class ConfigFileService:
         self.latest_signin = self.get_latest_signin()
 
     @staticmethod
-    def _get_local_config():
-        op_config_path = os_environ.get('ONEPASSWORD_CONFIG_FILE_PATH')
-        if op_config_path:
-            if not os_path.isfile(op_config_path):
-                raise ManagedException('The env varialbe ONEPASSWORD_CONFIG_FILE_PATH speciies a missing file for OnePassword CLI configuration')
-        else:
-            op_config_path = os_path.join(os_environ.get('HOME'), '.config','op', 'config')
-            if not os_path.isfile(op_config_path):
-                op_config_path = os_path.join(os_environ.get('HOME'), '.op', 'config')
-        if not os_path.isfile(op_config_path):
-            raise ManagedException('OnePassword CLI configuration is not present. Ensure you have run op signin')
-        with open(op_config_path) as op_config_file:
-            return json_load(op_config_file)
+    def _config_paths():
+        """Both places `op` has kept its config, oldest first.
+
+        The previous version preferred `~/.config/op/config` and only fell back to
+        `~/.op/config` when the first was absent. On a machine that has both, that
+        is backwards: here the preferred one dates from January 2023 while the
+        fallback is current, so the tool was reading three-year-old accounts.
+
+        Returning them oldest-first lets the caller merge with the newer winning,
+        which also handles an account present in one file and not the other.
+        """
+        override = os_environ.get('ONEPASSWORD_CONFIG_FILE_PATH')
+        if override:
+            if not os_path.isfile(override):
+                raise ManagedException(
+                    'ONEPASSWORD_CONFIG_FILE_PATH points at a missing file: %s' % override
+                )
+            return [override]
+
+        home = os_environ.get('HOME')
+        candidates = [
+            os_path.join(home, '.config', 'op', 'config'),
+            os_path.join(home, '.op', 'config'),
+        ]
+        existing = [path for path in candidates if os_path.isfile(path)]
+        return sorted(existing, key=lambda path: os_path.getmtime(path))
+
+    @classmethod
+    def _get_local_config(cls):
+        paths = cls._config_paths()
+        if not paths:
+            raise ManagedException(
+                'OnePassword CLI configuration is not present. Ensure you have run op signin'
+            )
+
+        merged = {}
+        accounts = {}
+        for path in paths:
+            with open(path) as config_file:
+                payload = json_load(config_file)
+            merged.update({k: v for k, v in payload.items() if k != 'accounts'})
+            for account in payload.get('accounts', []):
+                # Newer file wins, since paths are ordered oldest first.
+                accounts[account.get('accountUUID') or account.get('userUUID')] = account
+        merged['accounts'] = list(accounts.values())
+        return merged
+
+    def get_secret_key_from_account_uuid(self, account_uuid):
+        """The Secret Key `op` stores in the clear, one half of the derivation.
+
+        Matching on either identifier because the database addresses accounts by
+        `account_uuid` while some config entries only carry `userUUID`.
+        """
+        for account in self.config['accounts']:
+            if account_uuid in (account.get('accountUUID'), account.get('userUUID')):
+                key = account.get('accountKey')
+                if key:
+                    return key
+                raise ManagedException(
+                    'The op configuration has no Secret Key for account %s' % account_uuid
+                )
+        raise ManagedException('Unable to find account %s in the op configuration' % account_uuid)
 
     def get_latest_signin(self):
         if hasattr(self, 'latest_signin') and self.latest_signin:
