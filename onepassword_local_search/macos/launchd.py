@@ -33,7 +33,20 @@ def plist_path() -> Path:
     return AGENTS_DIR / f"{LABEL}.plist"
 
 
-def build_plist(executable: str | None = None) -> dict:
+def build_plist(
+    executable: str | None = None,
+    idle_ttl: float | None = None,
+    hard_ttl: float | None = None,
+) -> dict:
+    environment = {
+        "OP_LOCAL_RUNTIME_DIR": str(paths.runtime_dir()),
+        "OP_LOCAL_STATE_DIR": str(paths.state_dir()),
+    }
+    if idle_ttl is not None:
+        environment["OP_LOCAL_IDLE_TTL"] = str(int(idle_ttl))
+    if hard_ttl is not None:
+        environment["OP_LOCAL_HARD_TTL"] = str(int(hard_ttl))
+
     return {
         "Label": LABEL,
         "ProgramArguments": [executable or sys.executable, "-m", "onepassword_local_search", "daemon", "run"],
@@ -46,10 +59,7 @@ def build_plist(executable: str | None = None) -> dict:
         "ThrottleInterval": 10,
         "StandardErrorPath": str(LOG_DIR / "daemon.log"),
         "StandardOutPath": str(LOG_DIR / "daemon.log"),
-        "EnvironmentVariables": {
-            "OP_LOCAL_RUNTIME_DIR": str(paths.runtime_dir()),
-            "OP_LOCAL_STATE_DIR": str(paths.state_dir()),
-        },
+        "EnvironmentVariables": environment,
     }
 
 
@@ -57,7 +67,11 @@ class InstallError(Exception):
     """The agent could not be brought up. Carries whatever the log last said."""
 
 
-def install(executable: str | None = None) -> Path:
+def install(
+    executable: str | None = None,
+    idle_ttl: float | None = None,
+    hard_ttl: float | None = None,
+) -> Path:
     """Write the agent, load it, and wait until it is actually serving.
 
     Returning as soon as `launchctl bootstrap` exits was not enough: the socket does
@@ -69,7 +83,7 @@ def install(executable: str | None = None) -> Path:
     LOG_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
     target = plist_path()
     with open(target, "wb") as handle:
-        plistlib.dump(build_plist(executable), handle)
+        plistlib.dump(build_plist(executable, idle_ttl, hard_ttl), handle)
     target.chmod(0o644)
 
     _bootout()

@@ -42,6 +42,10 @@ class CliSimple:
 
         action_daemon = subparsers.add_parser('daemon', help='run or install the local daemon')
         action_daemon.add_argument('subcommand', choices=['run', 'install', 'uninstall', 'restart'])
+        action_daemon.add_argument('--idle-ttl', type=float, default=None,
+                                   help='seconds of inactivity before biometry is required again (default 600)')
+        action_daemon.add_argument('--hard-ttl', type=float, default=None,
+                                   help='seconds before the keys are discarded and the master password is required again (default 43200)')
 
         action_client = subparsers.add_parser('client', help='manage the clients allowed to connect')
         action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke'])
@@ -162,7 +166,7 @@ class CliSimple:
 
         if self.args.subcommand == 'install':
             try:
-                path = launchd.install()
+                path = launchd.install(idle_ttl=self.args.idle_ttl, hard_ttl=self.args.hard_ttl)
             except launchd.InstallError as error:
                 # Surfaced rather than swallowed: the previous version returned as
                 # soon as launchctl exited, so a failure to start looked like a
