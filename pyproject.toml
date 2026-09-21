@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onepassword-local-search"
+description = "Read and decrypt the local 1Password 8 database, without the op CLI"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "Mickaël Perrin", email = "dev@mickaelperrin.fr" }]
+# 3.12 is what this is developed and run against. 3.9 reached end of life in
+# October 2025 and `cryptography` will drop it; there is no reason to carry it,
+# since the package is no longer published and the only consumer on this machine
+# is onepassword-tools, which moves with it.
+requires-python = ">=3.12"
+dynamic = ["version"]
+
+dependencies = [
+    # 46.x is what this is tested against. The floor is 43 because everything
+    # used here is stable across that range; the ceiling exists so a major bump
+    # is a deliberate act rather than a surprise on someone's next install.
+    # The previous pin, 36.0.1 from 2021, has no arm64 wheel for any current
+    # Python -- a fresh install simply could not succeed.
+    "cryptography>=43,<47",
+    "pyotp>=2.9",
+]
+
+[project.optional-dependencies]
+# Never a hard dependency: without these the daemon still runs, it just falls
+# back to asking for the master password instead of a fingerprint, and says so
+# in `op-local status`.
+biometrics = [
+    "pyobjc-framework-LocalAuthentication>=10",
+    "pyobjc-framework-Security>=10",
+]
+dev = [
+    "pytest>=8",
+    "pytest-mock>=3.12",
+    "pytest-cov>=5",
+]
+
+[project.scripts]
+op-local = "onepassword_local_search.__main__:start"
+
+[project.urls]
+Homepage = "https://github.com/mickaelperrin/onepassword-local-search"
+
+[tool.setuptools]
+packages = { find = { include = ["onepassword_local_search*"] } }
+
+[tool.setuptools.dynamic]
+version = { attr = "onepassword_local_search.__version__.__version__" }
