@@ -53,6 +53,43 @@ class TestReadOnly:
         assert storage.connection.in_transaction is False
 
 
+class TestSurvivingAWalReset:
+    """1Password checkpoints and resets its WAL underneath us.
+
+    A connection opened `mode=ro` cannot maintain the `-shm` index that joins a WAL,
+    so a reset leaves it reading bytes that are no longer a database. It surfaced on
+    the live database as `file is not a database` from a daemon that had been serving
+    correctly two minutes earlier, on a file a fresh connection read perfectly.
+
+    The daemon holds one connection for its whole lifetime, so it is the caller that
+    meets this; a CLI invocation exits long before.
+    """
+
+    def test_a_dead_connection_is_reopened_and_the_read_succeeds(self, storage):
+        storage.connection.close()
+
+        assert len(storage.get_accounts()) > 0
+
+    def test_the_reopened_connection_is_still_read_only(self, storage):
+        storage.connection.close()
+        storage.get_accounts()
+
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            storage.connection.execute("CREATE TABLE uuid_mapping (op_uuid TEXT)")
+
+    def test_a_refused_write_is_not_retried(self, storage):
+        """Reopening would not make a write succeed, and must not: refusing is the point.
+
+        Without this guard every rejected write would silently cost a reconnection.
+        """
+        before = storage.connection
+
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            storage._execute("CREATE TABLE uuid_mapping (op_uuid TEXT)")
+
+        assert storage.connection is before
+
+
 class TestSchemaGuard:
     def test_a_supported_schema_passes(self, storage):
         storage.assert_schema()

@@ -121,6 +121,42 @@ class StorageService:
         connection.row_factory = sqlite3.Row
         return connection, mode
 
+    def _reconnect(self) -> None:
+        """Discard a connection 1Password has invalidated and open a fresh one.
+
+        1Password checkpoints and resets its WAL while we are reading. A connection
+        opened `mode=ro` cannot maintain the `-shm` index that joins a WAL, so a reset
+        underneath it leaves it reading bytes that are no longer a database. Observed
+        on the live database as `sqlite3.DatabaseError: file is not a database`, on a
+        file a fresh connection then read perfectly -- 2 accounts, 7822 items.
+
+        There is nothing to repair here, only a stale view to throw away. The module
+        docstring already says callers are expected to close between full scans; the
+        daemon holds one for its whole lifetime, which is precisely how it met this.
+        """
+        try:
+            self.connection.close()
+        except sqlite3.Error:
+            pass
+        self.connection, self.access_mode = self._connect(self.database_path)
+
+    def _execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
+        """The single door every read goes through, so every read survives a reset.
+
+        Retried exactly once. A second failure is a real problem -- a truncated file, a
+        schema that changed under us -- and looping on it would turn a broken database
+        into a hang.
+        """
+        try:
+            return self.connection.execute(sql, parameters)
+        except sqlite3.DatabaseError as error:
+            if isinstance(error, sqlite3.OperationalError) and "readonly" in str(error).lower():
+                # A refused write. Reopening would not make it succeed, and must not:
+                # refusing is the point of this class.
+                raise
+            self._reconnect()
+            return self.connection.execute(sql, parameters)
+
     def close(self) -> None:
         self.connection.close()
 
@@ -136,7 +172,7 @@ class StorageService:
         """Fail with a named difference rather than an opaque `no such table`."""
         present = {
             row["name"]
-            for row in self.connection.execute(
+            for row in self._execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
@@ -149,7 +185,7 @@ class StorageService:
             )
         for table, expected in REQUIRED_COLUMNS.items():
             columns = {
-                row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})")
+                row["name"] for row in self._execute(f"PRAGMA table_info({table})")
             }
             absent = expected - columns
             if absent:
@@ -164,7 +200,7 @@ class StorageService:
         This is how the daemon notices 1Password has synchronised underneath it,
         without polling file sizes or racing the WAL.
         """
-        return self.connection.execute("PRAGMA data_version").fetchone()[0]
+        return self._execute("PRAGMA data_version").fetchone()[0]
 
     def fingerprint(self) -> tuple[int, int, int]:
         info = self.database_path.stat()
@@ -190,11 +226,11 @@ class StorageService:
     def get_accounts(self) -> list[dict]:
         return [
             self._explode(row)
-            for row in self.connection.execute("SELECT account_uuid, data FROM accounts")
+            for row in self._execute("SELECT account_uuid, data FROM accounts")
         ]
 
     def get_account(self, account_uuid: str) -> dict | None:
-        row = self.connection.execute(
+        row = self._execute(
             "SELECT account_uuid, data FROM accounts WHERE account_uuid = ?", (account_uuid,)
         ).fetchone()
         return self._explode(row) if row else None
@@ -207,7 +243,7 @@ class StorageService:
         """
         return [
             self._explode(row)
-            for row in self.connection.execute(
+            for row in self._execute(
                 "SELECT key_name, data FROM objects_associated "
                 "WHERE type = ? AND account_uuid = ?",
                 (TYPE_KEYSET, account_uuid),
@@ -216,11 +252,11 @@ class StorageService:
 
     def get_vaults(self, account_uuid: str | None = None) -> list[dict]:
         if account_uuid is None:
-            cursor = self.connection.execute(
+            cursor = self._execute(
                 "SELECT account_uuid, vault_uuid, data FROM vaults"
             )
         else:
-            cursor = self.connection.execute(
+            cursor = self._execute(
                 "SELECT account_uuid, vault_uuid, data FROM vaults WHERE account_uuid = ?",
                 (account_uuid,),
             )
@@ -228,13 +264,13 @@ class StorageService:
 
     def get_item(self, item_uuid: str, account_uuid: str | None = None) -> dict | None:
         if account_uuid is None:
-            row = self.connection.execute(
+            row = self._execute(
                 "SELECT account_uuid, vault_uuid, item_uuid, version, data FROM items "
                 "WHERE item_uuid = ?",
                 (item_uuid,),
             ).fetchone()
         else:
-            row = self.connection.execute(
+            row = self._execute(
                 "SELECT account_uuid, vault_uuid, item_uuid, version, data FROM items "
                 "WHERE item_uuid = ? AND account_uuid = ?",
                 (item_uuid, account_uuid),
@@ -272,7 +308,7 @@ class StorageService:
             params.extend(sorted(SYSTEM_CATEGORY_UUIDS))
 
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        cursor = self.connection.execute(
+        cursor = self._execute(
             "SELECT account_uuid, vault_uuid, item_uuid, version, data FROM items" + where,
             params,
         )
