@@ -1,179 +1,277 @@
-from os import environ, path as os_path
-from sqlite3 import Connection, Cursor, connect as sqlite3_connect
-from onepassword_local_search.exceptions.ManagedException import ManagedException
-from onepassword_local_search.lib.utils import is_uuid
-from platform import system
+"""Read-only access to the 1Password 8 local database.
+
+Rewritten for the schema 1Password 8.12 introduced. The tables the previous
+version queried -- `account_objects`, `item_overviews`, `item_details` -- no
+longer exist, which is why every command failed with `no such table:
+account_objects`. Today the data lives in `accounts`, `vaults`, `items` and
+`objects_associated`, with the payload moved into `data` columns holding JSON.
+
+Three rules govern this module, and the first two are not stylistic.
+
+**Never write.** Version 1.x opened the database read-write and created its own
+`uuid_mapping` table inside it -- inside a file 1Password owns and migrates. The
+connection is opened `mode=ro` and further pinned with `PRAGMA query_only`, so an
+attempted write raises rather than succeeds. The uuid mapping now lives in our own
+database, in `MappingStore`.
+
+**Never hold a transaction open.** The database is in WAL mode and 1Password
+writes to it constantly. A reader that keeps a transaction open prevents the WAL
+from being checkpointed, so it grows without bound -- which the user experiences
+as 1Password getting slower. Every read is autocommit, and callers are expected to
+close between full scans.
+
+**Never interpolate.** The previous version built all fourteen of its queries with
+`%`, which was both a latent injection and a real bug on any value containing an
+apostrophe.
+"""
+
+from __future__ import annotations
+
 import json
-import re
+import sqlite3
+from os import environ
+from pathlib import Path
+from platform import system
+from typing import Iterator
+
+from onepassword_local_search.exceptions.ManagedException import ManagedException
+
+#: `objects_associated.type` for a keyset. Measured, not documented.
+TYPE_KEYSET = 36
+
+#: `items.data.state`: 0 is active, 1 is trashed. Replaces the old `trashed`
+#: column, which no longer exists.
+STATE_ACTIVE = 0
+
+MACOS_DB_PATH = (
+    "Library/Group Containers/2BUA8C4S2C.com.1password/"
+    "Library/Application Support/1Password/Data/1password.sqlite"
+)
+WINDOWS_DB_PATH = "1password/data/1password.sqlite"
+
+REQUIRED_TABLES = {"accounts", "vaults", "items", "objects_associated"}
+REQUIRED_COLUMNS = {
+    "accounts": {"account_uuid", "data"},
+    "vaults": {"account_uuid", "vault_uuid", "data"},
+    "items": {"account_uuid", "vault_uuid", "item_uuid", "data"},
+    "objects_associated": {"type", "account_uuid", "key_name", "data"},
+}
+
+
+class UnsupportedSchemaError(ManagedException):
+    """The local database is not in a shape this version understands.
+
+    Raised with the difference spelled out, because the whole reason this project
+    broke silently for two years is that a schema change surfaced as an opaque
+    `no such table`.
+    """
 
 
 class StorageService:
+    """Reads accounts, keysets, vaults and items. Decrypts nothing."""
 
-    app_path: str
-    con: Connection
-    cur: Cursor
-    uuid_mapping_table_name: str = 'uuid_mapping'
-    custom_uuid_mapping: str = None
-
-    def __init__(self, custom_uuid_mapping=None):
-        self.custom_uuid_mapping = custom_uuid_mapping
-        self.con = self.set_database_connexion()
-        self.cur = self.con.cursor()
-        if custom_uuid_mapping:
-            self.checks_for_uuid_mapping()
-
-    def checks_for_uuid_mapping(self):
-        if not self._has_table(StorageService.uuid_mapping_table_name):
-            self.create_uuid_mapping_table()
+    def __init__(self, database_path: str | None = None) -> None:
+        self.database_path = Path(database_path or self.guess_database_path())
+        if not self.database_path.is_file():
+            raise ManagedException(f"1Password database not found at {self.database_path}")
+        self.connection, self.access_mode = self._connect(self.database_path)
 
     @staticmethod
-    def _dict_factory(cursor, row):
-        d = {}
-        for idx, col in enumerate(cursor.description):
-            d[col[0]] = row[idx]
-        return d
-
-    def _has_table(self, table_name):
-        query = "SELECT name from sqlite_master WHERE type='table' AND name='%s';" % table_name
-        return self.con.execute(query).fetchone()
-
-    def create_uuid_mapping_table(self):
-        request = """
-                    BEGIN;
-                    CREATE TABLE IF NOT EXISTS %s (                        
-                        op_uuid TEXT,
-                        custom_uuid TEXT,
-                        lpass_uuid TEXT,
-                        PRIMARY KEY (op_uuid, custom_uuid)
-                    );
-                    CREATE INDEX idx_%s_custom_uuid ON %s (custom_uuid);
-                    CREATE INDEX idx_%s_lpass_uuid ON %s (lpass_uuid);
-                    COMMIT;
-                  """ % (StorageService.uuid_mapping_table_name, StorageService.uuid_mapping_table_name,
-                         StorageService.uuid_mapping_table_name, StorageService.uuid_mapping_table_name,
-                         StorageService.uuid_mapping_table_name)
-        return self.con.executescript(request)
-
-    def truncate_uuid_mapping_table(self):
-        request = """
-                    BEGIN;
-                    DELETE FROM uuid_mapping; 
-                    COMMIT;
-                  """
-        return self.con.executescript(request)
-
-    def uuid_mapping_has_entries(self):
-        query = "SELECT COUNT(custom_uuid) as nb FROM %s" % StorageService.uuid_mapping_table_name
-        return self.cur.execute(query).fetchone()['nb']
-
-    def get_item_by_uuid(self, uuid, custom_uuid_mapping=None):
-        if self.custom_uuid_mapping is None and custom_uuid_mapping is None:
-            if is_uuid(uuid):
-                custom_uuid_mapping = 'UUID'
-            elif re.match('^[0-9]+$', uuid):
-                custom_uuid_mapping = 'LASTPASS'
-            else:
-                custom_uuid_mapping = self.custom_uuid_mapping
-        else:
-            custom_uuid_mapping = self.custom_uuid_mapping
-        if custom_uuid_mapping == 'UUID':
-            query = "SELECT * FROM item_overviews WHERE uuid = (SELECT op_uuid FROM %s WHERE custom_uuid='%s')" % (StorageService.uuid_mapping_table_name, uuid)
-        elif custom_uuid_mapping == 'LASTPASS':
-            query = "SELECT * FROM item_overviews WHERE uuid = (SELECT op_uuid FROM %s WHERE lpass_uuid='%s')" % (StorageService.uuid_mapping_table_name, uuid)
-        else:
-            query = "SELECT * FROM item_overviews WHERE uuid = '%s'" % uuid
-        res = self.cur.execute(query).fetchone()
-        if res is None:
-            raise ManagedException('Unable to find item with uuid: %s' % uuid)
-        query_details = "SELECT enc_details FROM item_details WHERE id = '%s';" % res['id']
-        res['enc_details'] = self.cur.execute(query_details).fetchone()['enc_details']
-        return res
-
-    def list_mapping(self):
-        query = "SELECT * FROM %s;" % StorageService.uuid_mapping_table_name
-        return self.cur.execute(query).fetchall()
-
-    def add_uuid_mapping(self, custom_uuid, op_uuid, lpass_uuid):
-        if lpass_uuid is None:
-            lpass_uuid = ''
-        request = "INSERT INTO %s VALUES ('%s','%s','%s')" % (StorageService.uuid_mapping_table_name, op_uuid, custom_uuid, lpass_uuid)
-        return self.cur.execute(request)
+    def guess_database_path() -> str:
+        override = environ.get("ONEPASSWORD_LOCAL_DATABASE_PATH")
+        if override:
+            return override
+        if system() == "Darwin":
+            return str(Path.home() / MACOS_DB_PATH)
+        if system() == "Windows":
+            local_app_data = environ.get("LocalAppData")
+            if not local_app_data:
+                raise ManagedException("LocalAppData is not set; cannot locate the database")
+            return str(Path(local_app_data) / WINDOWS_DB_PATH)
+        raise ManagedException(
+            f"unsupported platform {system()!r}; set ONEPASSWORD_LOCAL_DATABASE_PATH"
+        )
 
     @staticmethod
-    def guess_database_path():
-        if environ.get('ONEPASSWORD_LOCAL_DATABASE_PATH'):
-            path = environ.get('ONEPASSWORD_LOCAL_DATABASE_PATH')
-        elif system() == 'Darwin':
-            path = os_path.join(environ.get('HOME'), 'Library', 'Group Containers', '2BUA8C4S2C.com.1password', 'Library', 'Application Support', '1Password', 'Data', '1password.sqlite')
-        elif system() == 'Windows':
-            path = os_path.join(environ.get('LocalAppData'), '1password', 'data', '1Password10.sqlite')
+    def _connect(path: Path) -> tuple[sqlite3.Connection, str]:
+        """Open read-only, falling back to `query_only` if the WAL refuses.
+
+        `mode=ro` works on the live database today (measured), but SQLite can
+        need to write the `-shm` index to join a WAL, so the fallback stays.
+        Both paths are write-proof: one refuses at the VFS layer, the other at the
+        statement layer.
+
+        `isolation_level=None` is what keeps reads in autocommit, so no implicit
+        transaction is ever left open across calls.
+        """
+        try:
+            connection = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True, isolation_level=None, check_same_thread=False
+            )
+            connection.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            mode = "mode=ro"
+        except sqlite3.OperationalError:
+            connection = sqlite3.connect(
+                str(path), isolation_level=None, check_same_thread=False
+            )
+            mode = "query_only"
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA busy_timeout = 2000")
+        connection.row_factory = sqlite3.Row
+        return connection, mode
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def __enter__(self) -> "StorageService":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    # -- integrity and change detection -------------------------------------
+
+    def assert_schema(self) -> None:
+        """Fail with a named difference rather than an opaque `no such table`."""
+        present = {
+            row["name"]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        missing = REQUIRED_TABLES - present
+        if missing:
+            raise UnsupportedSchemaError(
+                "the 1Password database is missing table(s) "
+                f"{', '.join(sorted(missing))}. It has {', '.join(sorted(present))}. "
+                "1Password has most likely changed its local schema again."
+            )
+        for table, expected in REQUIRED_COLUMNS.items():
+            columns = {
+                row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})")
+            }
+            absent = expected - columns
+            if absent:
+                raise UnsupportedSchemaError(
+                    f"table {table} is missing column(s) {', '.join(sorted(absent))}; "
+                    f"it has {', '.join(sorted(columns))}"
+                )
+
+    def data_version(self) -> int:
+        """Changes whenever another connection commits.
+
+        This is how the daemon notices 1Password has synchronised underneath it,
+        without polling file sizes or racing the WAL.
+        """
+        return self.connection.execute("PRAGMA data_version").fetchone()[0]
+
+    def fingerprint(self) -> tuple[int, int, int]:
+        info = self.database_path.stat()
+        return (info.st_ino, info.st_size, self.data_version())
+
+    # -- reads ---------------------------------------------------------------
+
+    @staticmethod
+    def _explode(row: sqlite3.Row, blob_column: str = "data") -> dict:
+        """Flatten a row's JSON payload up into the row itself.
+
+        Callers never see a blob: `items` comes back with `overview` and
+        `details` as dicts, ready for the keyring.
+        """
+        exploded = {key: row[key] for key in row.keys() if key != blob_column}
+        payload = row[blob_column]
+        if payload is not None:
+            parsed = json.loads(payload)
+            if isinstance(parsed, dict):
+                exploded.update(parsed)
+        return exploded
+
+    def get_accounts(self) -> list[dict]:
+        return [
+            self._explode(row)
+            for row in self.connection.execute("SELECT account_uuid, data FROM accounts")
+        ]
+
+    def get_account(self, account_uuid: str) -> dict | None:
+        row = self.connection.execute(
+            "SELECT account_uuid, data FROM accounts WHERE account_uuid = ?", (account_uuid,)
+        ).fetchone()
+        return self._explode(row) if row else None
+
+    def get_keysets(self, account_uuid: str) -> list[dict]:
+        """Every keyset of an account, root and rotated alike.
+
+        The caller resolves them by fixed point; ordering here would be a lie,
+        since nothing in the row says which keyset wraps which.
+        """
+        return [
+            self._explode(row)
+            for row in self.connection.execute(
+                "SELECT key_name, data FROM objects_associated "
+                "WHERE type = ? AND account_uuid = ?",
+                (TYPE_KEYSET, account_uuid),
+            )
+        ]
+
+    def get_vaults(self, account_uuid: str | None = None) -> list[dict]:
+        if account_uuid is None:
+            cursor = self.connection.execute(
+                "SELECT account_uuid, vault_uuid, data FROM vaults"
+            )
         else:
-            path = None
+            cursor = self.connection.execute(
+                "SELECT account_uuid, vault_uuid, data FROM vaults WHERE account_uuid = ?",
+                (account_uuid,),
+            )
+        return [self._explode(row) for row in cursor]
 
-        if path is not None and path != '':
-            return path
+    def get_item(self, item_uuid: str, account_uuid: str | None = None) -> dict | None:
+        if account_uuid is None:
+            row = self.connection.execute(
+                "SELECT account_uuid, vault_uuid, item_uuid, version, data FROM items "
+                "WHERE item_uuid = ?",
+                (item_uuid,),
+            ).fetchone()
         else:
-            raise ManagedException('Unable to determine 1Password local database patsh')
+            row = self.connection.execute(
+                "SELECT account_uuid, vault_uuid, item_uuid, version, data FROM items "
+                "WHERE item_uuid = ? AND account_uuid = ?",
+                (item_uuid, account_uuid),
+            ).fetchone()
+        return self._explode(row) if row else None
 
-    def set_database_connexion(self):
-        path = os_path.expandvars(self.guess_database_path())
-        if not os_path.isfile(path):
-            raise ManagedException('Database file not found at ' + path)
-        con = sqlite3_connect(path)
-        con.row_factory = self._dict_factory
-        return con
+    def iter_items(
+        self,
+        account_uuids: list[str] | None = None,
+        vault_uuids: list[str] | None = None,
+        include_archived: bool = False,
+    ) -> Iterator[dict]:
+        """Stream items, trashed ones excluded by default.
 
-    def get_account_id_from_account_uuid(self, account_uuid):
-        query = "select id from accounts where account_uuid='%s';" % account_uuid
-        return self.cur.execute(query).fetchone()['id']
+        `state` lives inside the JSON payload rather than in a column, so the
+        filter uses `json_extract`. That is available here -- measured on SQLite
+        3.51 -- and pushing it down avoids parsing thousands of rows only to
+        discard a third of them.
+        """
+        clauses = []
+        params: list[object] = []
+        if account_uuids:
+            clauses.append(f"account_uuid IN ({','.join('?' * len(account_uuids))})")
+            params.extend(account_uuids)
+        if vault_uuids:
+            clauses.append(f"vault_uuid IN ({','.join('?' * len(vault_uuids))})")
+            params.extend(vault_uuids)
+        if not include_archived:
+            clauses.append("json_extract(data, '$.state') = ?")
+            params.append(STATE_ACTIVE)
 
-    def _get_account_key(self, account_id, keytype):
-        query = "select data from account_objects where account_id=%s and object_type='keyset';" % account_id
-        keysets = self.cur.execute(query).fetchall()
-        for data in keysets:
-            keyset = json.loads(data['data'])
-            if keyset['encrypted_by'] != 'mp':
-                continue
-            return keyset[keytype]
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        cursor = self.connection.execute(
+            "SELECT account_uuid, vault_uuid, item_uuid, version, data FROM items" + where,
+            params,
+        )
+        for row in cursor:
+            yield self._explode(row)
 
-    def get_encrypted_symmetric_key(self, account_id):
-        return self._get_account_key(account_id, 'enc_sym_key')
-
-    def get_account_key(self, account_id):
-        return self._get_account_key(account_id, 'enc_sign_key')
-
-    def get_encrypted_private_key(self, account_id):
-        return self._get_account_key(account_id, 'enc_pri_key')
-
-    def get_encrypted_vault_key(self, vault_id, account_id):
-        query = "select data from account_objects where object_type='vault' and id=%s and account_id=%s;" % (vault_id, account_id)
-        data = json.loads(self.cur.execute(query).fetchone()['data'])
-        return data['enc_vault_key']
-
-    def list(self, account_ids):
-        query = "select * from item_overviews, item_details where item_details.id = item_overviews.id and trashed=0 and vault_id in (%s);" \
-                % ','.join([ str(vault['id']) for vault in self.get_vaults_owned_by_accounts(account_ids) ])
-        return self.cur.execute(query).fetchall()
-
-    def get_vaults_owned_by_accounts(self, accounts=None):
-        query_append = ""
-        if accounts is not None and accounts != []:
-            query_append = " and account_id IN (%s)" % ','.join(accounts)
-        # currently we don't support type E
-        query = "select * from account_objects where object_type == 'vault' " + query_append + ";"
-        vaults = self.cur.execute(query).fetchall()
-        vaults_supported = []
-        for vault in vaults:
-            data = json.loads(vault['data'])
-            if data['vault_type'] == 'E':
-                continue
-            vaults_supported.append(vault)
-        return vaults_supported
-
-    def get_account_uuid_from_account_id(self, account_id):
-        query = "select account_uuid from accounts where id='%s';" % account_id
-        return self.cur.execute(query).fetchone()['account_uuid']
-
-    def get_main_account_uuid(self):
-        query = "select account_uuid from accounts order by id asc limit 1"
-        return self.cur.execute(query).fetchone()['account_uuid']
+    def count_items(self, **kwargs) -> int:
+        return sum(1 for _ in self.iter_items(**kwargs))

@@ -1,0 +1,227 @@
+"""Tests for read-only access to the 1Password database.
+
+The first test in here is the one that matters most, and it is the one nobody
+wrote in 2022: version 1.x opened 1Password's own database read-write and created
+a table inside it. That is now impossible rather than merely discouraged, and this
+suite is what keeps it impossible.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+import pytest
+
+from onepassword_local_search.exceptions.ManagedException import ManagedException
+from onepassword_local_search.services.StorageService import (
+    TYPE_KEYSET,
+    StorageService,
+    UnsupportedSchemaError,
+)
+
+
+@pytest.fixture
+def storage(fixture_db):
+    service = StorageService(str(fixture_db.path))
+    yield service
+    service.close()
+
+
+class TestReadOnly:
+    def test_writes_are_refused(self, storage):
+        """The regression guard for the original sin of version 1.x."""
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            storage.connection.execute("CREATE TABLE uuid_mapping (op_uuid TEXT)")
+
+    def test_updates_are_refused(self, storage):
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            storage.connection.execute("UPDATE items SET version = 99")
+
+    def test_a_full_scan_leaves_the_file_byte_identical(self, fixture_db, storage):
+        before = hashlib.sha256(fixture_db.path.read_bytes()).hexdigest()
+        list(storage.iter_items())
+        storage.get_vaults()
+        storage.get_accounts()
+        assert hashlib.sha256(fixture_db.path.read_bytes()).hexdigest() == before
+
+    def test_no_transaction_is_left_open(self, storage):
+        """A reader holding a transaction stops 1Password checkpointing its WAL,
+        which the user experiences as 1Password getting slower."""
+        list(storage.iter_items())
+        assert storage.connection.in_transaction is False
+
+
+class TestSchemaGuard:
+    def test_a_supported_schema_passes(self, storage):
+        storage.assert_schema()
+
+    def test_a_missing_table_is_named(self, tmp_path):
+        """The 2023 breakage surfaced as `no such table: account_objects` from deep
+        inside a query. It should surface here, saying what differs."""
+        path = tmp_path / "mangled.sqlite"
+        con = sqlite3.connect(str(path))
+        con.executescript(
+            "CREATE TABLE accounts (account_uuid TEXT, data BLOB);"
+            "CREATE TABLE vaults (account_uuid TEXT, vault_uuid TEXT, data BLOB);"
+        )
+        con.commit()
+        con.close()
+
+        service = StorageService(str(path))
+        try:
+            with pytest.raises(UnsupportedSchemaError) as caught:
+                service.assert_schema()
+            assert "items" in str(caught.value)
+            assert "objects_associated" in str(caught.value)
+        finally:
+            service.close()
+
+    def test_a_missing_column_is_named(self, tmp_path):
+        path = tmp_path / "short-columns.sqlite"
+        con = sqlite3.connect(str(path))
+        con.executescript(
+            "CREATE TABLE accounts (account_uuid TEXT, data BLOB);"
+            "CREATE TABLE vaults (account_uuid TEXT, vault_uuid TEXT, data BLOB);"
+            "CREATE TABLE items (account_uuid TEXT, data BLOB);"
+            "CREATE TABLE objects_associated (type INT, account_uuid TEXT, key_name TEXT, data BLOB);"
+        )
+        con.commit()
+        con.close()
+
+        service = StorageService(str(path))
+        try:
+            with pytest.raises(UnsupportedSchemaError, match="item_uuid"):
+                service.assert_schema()
+        finally:
+            service.close()
+
+    def test_a_missing_database_is_reported_clearly(self, tmp_path):
+        with pytest.raises(ManagedException, match="not found"):
+            StorageService(str(tmp_path / "absent.sqlite"))
+
+
+class TestReads:
+    def test_accounts_are_flattened(self, fixture_db, storage):
+        accounts = storage.get_accounts()
+        assert len(accounts) == len(fixture_db.accounts)
+        by_uuid = {a["account_uuid"]: a for a in accounts}
+        for spec in fixture_db.accounts:
+            # The payload is lifted out of the blob, so callers never see JSON.
+            assert by_uuid[spec.account_uuid]["user_email"] == spec.email
+
+    def test_an_unknown_account_is_none(self, storage):
+        assert storage.get_account("NOSUCHACCOUNT") is None
+
+    def test_keysets_come_back_with_their_name(self, fixture_db, storage):
+        for spec in fixture_db.accounts:
+            keysets = storage.get_keysets(spec.account_uuid)
+            assert keysets
+            assert all("key_name" in ks and "encSymKey" in ks for ks in keysets)
+            roots = [ks for ks in keysets if ks["encryptedBy"] == "mp"]
+            assert len(roots) == 1, "an account has exactly one root keyset"
+
+    def test_vaults_can_be_scoped_to_one_account(self, fixture_db, storage):
+        everything = storage.get_vaults()
+        assert len(everything) == len(fixture_db.vaults)
+        for spec in fixture_db.accounts:
+            scoped = storage.get_vaults(spec.account_uuid)
+            assert {v["vault_uuid"] for v in scoped} == {
+                uuid_
+                for uuid_, vault in fixture_db.vaults.items()
+                if vault["account_uuid"] == spec.account_uuid
+            }
+
+    def test_get_item_finds_by_uuid_alone(self, fixture_db, storage):
+        item_uuid = next(iter(fixture_db.items))
+        item = storage.get_item(item_uuid)
+        assert item is not None
+        assert item["item_uuid"] == item_uuid
+        # overview and details arrive as dicts, ready for the keyring
+        assert isinstance(item["overview"], dict)
+        assert isinstance(item["details"], dict)
+
+    def test_get_item_can_be_scoped_to_an_account(self, fixture_db, storage):
+        item_uuid, expected = next(iter(fixture_db.items.items()))
+        other = next(
+            a.account_uuid
+            for a in fixture_db.accounts
+            if a.account_uuid != expected["account_uuid"]
+        )
+        assert storage.get_item(item_uuid, account_uuid=other) is None
+
+    def test_an_unknown_item_is_none(self, storage):
+        assert storage.get_item("nosuchitem") is None
+
+
+class TestItemFiltering:
+    def test_trashed_items_are_excluded_by_default(self, fixture_db, storage):
+        """A deleted item resurfacing is a failure of trust, not of performance."""
+        returned = {item["item_uuid"] for item in storage.iter_items()}
+        archived = {uuid_ for uuid_, i in fixture_db.items.items() if i["state"] != 0}
+        assert archived, "the fixture must contain archived items"
+        assert not (returned & archived)
+
+    def test_archived_items_can_be_asked_for(self, fixture_db, storage):
+        returned = {item["item_uuid"] for item in storage.iter_items(include_archived=True)}
+        assert returned == set(fixture_db.items)
+
+    def test_items_can_be_scoped_to_accounts(self, fixture_db, storage):
+        spec = fixture_db.accounts[0]
+        for item in storage.iter_items(account_uuids=[spec.account_uuid]):
+            assert item["account_uuid"] == spec.account_uuid
+
+    def test_items_can_be_scoped_to_vaults(self, fixture_db, storage):
+        vault_uuid = next(iter(fixture_db.vaults))
+        for item in storage.iter_items(vault_uuids=[vault_uuid]):
+            assert item["vault_uuid"] == vault_uuid
+
+    def test_count_matches_iteration(self, storage):
+        assert storage.count_items() == len(list(storage.iter_items()))
+
+
+class TestQueryParameterisation:
+    def test_a_quote_in_an_identifier_is_not_interpolated(self, storage):
+        """Version 1.x built all fourteen queries with `%`. An apostrophe in a
+        value was a real bug there, and an injection in principle."""
+        assert storage.get_item("' OR 1=1 --") is None
+        assert storage.get_account("'; DROP TABLE items; --") is None
+        assert storage.get_keysets("'; DROP TABLE items; --") == []
+        # The table is still there.
+        assert storage.count_items() > 0
+
+
+class TestChangeDetection:
+    def test_data_version_is_readable(self, storage):
+        assert isinstance(storage.data_version(), int)
+
+    def test_fingerprint_is_stable_while_nothing_changes(self, storage):
+        assert storage.fingerprint() == storage.fingerprint()
+
+    def test_fingerprint_moves_when_the_database_changes(self, fixture_db, storage):
+        """This is what tells the daemon 1Password has synchronised underneath it."""
+        before = storage.fingerprint()
+        writer = sqlite3.connect(str(fixture_db.path))
+        try:
+            writer.execute(
+                "INSERT INTO config (name, value) VALUES (?, ?)", ("probe", "1")
+            )
+            writer.commit()
+        finally:
+            writer.close()
+        assert storage.fingerprint() != before
+        # leave the fixture as we found it, it is session-scoped
+        cleaner = sqlite3.connect(str(fixture_db.path))
+        cleaner.execute("DELETE FROM config WHERE name = 'probe'")
+        cleaner.commit()
+        cleaner.close()
+
+
+class TestKeysetConstant:
+    def test_type_keyset_matches_the_factory(self, fixture_db, storage):
+        """If these drift apart the fixture silently stops testing anything."""
+        rows = storage.connection.execute(
+            "SELECT DISTINCT type FROM objects_associated"
+        ).fetchall()
+        assert [row[0] for row in rows] == [TYPE_KEYSET]
