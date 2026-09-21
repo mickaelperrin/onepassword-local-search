@@ -468,7 +468,10 @@ class DaemonService:
 
         An overview with a bare `url` and no `URLs` still yields one primary entry.
         """
-        primary = overview.get("url")
+        # Missing and empty are the same thing here, and treating them alike is what
+        # makes the comparison below come out the way `op` does on items whose href
+        # is blank.
+        primary = overview.get("url") or ""
         entries = overview.get("URLs")
 
         if isinstance(entries, list) and entries:
@@ -476,11 +479,15 @@ class DaemonService:
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                href = entry.get("u")
-                if not href:
+                href = entry.get("u") or ""
+                label = sanitize_text(entry.get("l"))
+                # An entry with neither is nothing at all. But an entry with only a
+                # label is real: four items store their address in the label and
+                # leave the href blank, and `op` emits those with `href: ""` rather
+                # than dropping them.
+                if not href and not label:
                     continue
                 url = {"href": href, "primary": href == primary}
-                label = sanitize_text(entry.get("l"))
                 if label:
                     url["label"] = label
                 urls.append(url)

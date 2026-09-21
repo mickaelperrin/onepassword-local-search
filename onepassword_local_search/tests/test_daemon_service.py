@@ -428,3 +428,15 @@ class TestOpParity:
         item = Item({"item_uuid": "x", "vault_uuid": "v", "account_uuid": "a"})
         item.overview = {"title": "t", "ainfo": ""}
         assert service._as_list_item(item, service.session.account_service)["additional_information"] is None
+
+    def test_an_entry_whose_address_is_in_the_label_is_kept(self):
+        """Four real items leave the href blank and put the address in the label.
+        `op` emits those with `href: ""`; dropping them made us list no url where
+        `op` listed one."""
+        overview = {"URLs": [{"u": "", "l": "https://www.shopify.com/fr"}]}
+        assert DaemonService._urls(overview) == [
+            {"href": "", "primary": True, "label": "https://www.shopify.com/fr"}
+        ]
+
+    def test_an_entirely_empty_entry_is_dropped(self):
+        assert DaemonService._urls({"URLs": [{}, {"u": "", "l": ""}]}) == []
