@@ -83,7 +83,44 @@ class OnePassword:
         mapped = self.mappingStore.lookup(uuid)
         return mapped or uuid
 
+    def _try_daemon(self, uuid, field):
+        """Serve a field from the daemon when one is listening and unlocked.
+
+        This is the whole point of the daemon from the CLI's side: without it,
+        every invocation derives keys from scratch and asks for a master
+        password. With it, the answer costs a socket round trip.
+
+        Silence is the right behaviour on every failure here. No daemon, locked,
+        quota spent -- each means "fall back to doing it locally", which still
+        works, just more slowly and with a prompt. Only `get` is routed: the
+        daemon returns list items as plain dicts, while `get_items` is contracted
+        to return `Item` objects that `onepassword-tools` calls methods on.
+        """
+        if field is None:
+            return None
+        try:
+            from onepassword_local_search.daemon.client import (
+                DaemonClient,
+                DaemonFailure,
+                DaemonUnavailable,
+            )
+        except ImportError:
+            return None
+        client = DaemonClient()
+        if not client.available():
+            return None
+        try:
+            return client.request("get", {"item_uuid": uuid, "field": field})["value"]
+        except (DaemonUnavailable, DaemonFailure, KeyError, TypeError):
+            return None
+
     def get(self, uuid, field=None, custom_mapping=None, output=True):
+        from_daemon = self._try_daemon(self._resolve_uuid(uuid, custom_mapping), field)
+        if from_daemon is not None:
+            if output:
+                print(from_daemon, end="")
+            return from_daemon
+
         self.ensure_unlocked()
         row = self.storageService.get_item(self._resolve_uuid(uuid, custom_mapping))
         if row is None:
