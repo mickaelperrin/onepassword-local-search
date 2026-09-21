@@ -379,6 +379,15 @@ class TestOpParity:
         for value in ("généré", "tab\there", "line\nbreak", ""):
             assert sanitize_text(value) == value
 
+    def test_whitespace_is_preserved_exactly(self):
+        """`op` does not trim. 48 real titles end in a space and 32 `ainfo` values
+        are a single space; an earlier version trimmed and broke all 80."""
+        from onepassword_local_search.daemon.service import sanitize_text
+
+        assert sanitize_text("API key ") == "API key "
+        assert sanitize_text(" ") == " "
+        assert sanitize_text("  leading") == "  leading"
+
     def test_the_personal_vault_is_named_by_account_type(self, fixture_db, tmp_path):
         """Its stored attributes say "Private" in both cases, the name it carried
         before the rename. 1Password shows "Personal" on an individual account and

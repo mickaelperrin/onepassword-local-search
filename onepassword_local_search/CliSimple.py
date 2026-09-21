@@ -41,7 +41,7 @@ class CliSimple:
         action_status = subparsers.add_parser('status', help='what the daemon currently holds')
 
         action_daemon = subparsers.add_parser('daemon', help='run or install the local daemon')
-        action_daemon.add_argument('subcommand', choices=['run', 'install', 'uninstall'])
+        action_daemon.add_argument('subcommand', choices=['run', 'install', 'uninstall', 'restart'])
 
         action_client = subparsers.add_parser('client', help='manage the clients allowed to connect')
         action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke'])
@@ -161,8 +161,19 @@ class CliSimple:
         from onepassword_local_search.macos import launchd
 
         if self.args.subcommand == 'install':
-            path = launchd.install()
-            print(f'installed and loaded: {path}')
+            try:
+                path = launchd.install()
+            except launchd.InstallError as error:
+                # Surfaced rather than swallowed: the previous version returned as
+                # soon as launchctl exited, so a failure to start looked like a
+                # success and only showed up as a missing socket one command later.
+                raise ManagedException(f'could not start the daemon.\n{error}')
+            print(f'installed and running: {path}')
+            print(f'socket: {launchd.paths.socket_path()}')
+            print('Unlock it with: op-local unlock')
+        elif self.args.subcommand == 'restart':
+            launchd.restart()
+            print('restarted (keys discarded; run `op-local unlock`)')
         else:
             launchd.uninstall()
             print('uninstalled')

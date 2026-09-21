@@ -94,15 +94,17 @@ def _is_droppable(ch: str) -> bool:
 
 
 def sanitize_text(value):
-    """Clean a string meant to be displayed, the way `op` does.
+    """Drop the characters `op` drops, and nothing more.
 
-    Surrounding whitespace goes too: one real item carries a leading zero-width
-    space, and `op` returns it trimmed.
+    Deliberately does NOT trim. An earlier version did, on the theory that the one
+    item with a leading zero-width space came back trimmed from `op` -- but that was
+    the character being removed, not the string being trimmed. Measuring against
+    5426 real items showed `op` preserves ordinary whitespace exactly: 48 titles end
+    in a space and 32 `ainfo` values are a single space. Trimming broke all 80.
     """
     if not isinstance(value, str):
         return value
-    cleaned = "".join(ch for ch in value if not _is_droppable(ch)).strip()
-    return cleaned
+    return "".join(ch for ch in value if not _is_droppable(ch))
 
 
 from onepassword_local_search.services.AccountService import AccountService
