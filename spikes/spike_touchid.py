@@ -47,6 +47,28 @@ item at all. That closes the door on ever persisting the MUK behind a biometric
 ACL -- the option the plan parked behind a disabled `store_muk_in_keychain` flag.
 Keeping keys in memory only is therefore no longer a trade-off that was chosen;
 it is the only thing reachable from here.
+
+FOLLOW-UP (same day): "could we just bundle and sign it?" was measured rather than
+argued, across four configurations on this machine, which carries an Apple
+Development certificate (team A48FV2X6HA) and no provisioning profile:
+
+    python, ad-hoc, plain keychain item           OK -- and readable with NO prompt
+    python, ad-hoc, biometric ACL                 -34018
+    swift, team-signed + bundle id, no entitlement -34018
+    swift, team-signed + keychain-access-groups   KILLED at launch (SIGKILL)
+
+So bundling is not the blocker. The biometric keychain needs the
+`keychain-access-groups` entitlement; that entitlement needs a provisioning profile
+authorising it; and without one the system kills the process outright rather than
+degrading. A profile means a paid Apple Developer Program membership -- a free
+account issues them, but they expire after seven days.
+
+Worth knowing before anyone spends the $99: a signed helper that merely hands the
+MUK back to this Python daemon moves the boundary rather than closing the gap.
+Whatever can invoke the helper gets the key after one Touch ID, and an ad-hoc-signed
+caller has no stable identity to pin against. Doing it properly means the daemon
+itself lives inside the signed bundle, which means signing the interpreter and its
+dylibs. That is a project, not a flag.
 """
 
 from __future__ import annotations
