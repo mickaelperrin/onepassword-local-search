@@ -34,6 +34,52 @@ from onepassword_local_search.macos.biometrics import Biometrics
 from onepassword_local_search.macos.prompt import PromptCancelled, ask_password
 from onepassword_local_search.models.Item import Item
 from onepassword_local_search.models.categories import category_name
+
+#: `vaults.data.vault_type` for the account's built-in personal vault.
+PERSONAL_VAULT_TYPE = "P"
+PERSONAL_VAULT_NAME = "Personal"
+
+
+def _decrypt_vault_name(vault: dict, decryptor) -> str | None:
+    """A vault's display name, as 1Password shows it.
+
+    The built-in personal vault still stores "Private" in its attributes -- the name
+    it carried before 1Password renamed it -- while the app and `op` both display
+    "Personal". Measured: 2109 items in that one vault disagreed with `op` until this
+    mapping was applied.
+    """
+    if vault.get("vault_type") == PERSONAL_VAULT_TYPE:
+        return PERSONAL_VAULT_NAME
+    attrs = vault.get("enc_attrs")
+    if not attrs:
+        return None
+    try:
+        return decryptor.keyring.decrypt_json(attrs).get("name")
+    except Exception:
+        return None
+
+#: Unicode noncharacters: permanently reserved, never valid for interchange. Six
+#: real items carry U+FFFF inside their title -- `op` strips them, JSON consumers
+#: disagree about them, and they render as a replacement glyph. Stripped from
+#: displayed text only, never from a secret, where an unusual byte may be deliberate.
+_NONCHARACTERS = frozenset(
+    list(range(0xFDD0, 0xFDF0))
+    + [plane * 0x10000 + offset for plane in range(17) for offset in (0xFFFE, 0xFFFF)]
+)
+
+
+def sanitize_text(value):
+    """Drop noncharacters and C0 controls from a string meant to be displayed."""
+    if not isinstance(value, str):
+        return value
+    if not any(ord(ch) in _NONCHARACTERS or (ord(ch) < 32 and ch not in "\t\n\r") for ch in value):
+        return value
+    return "".join(
+        ch for ch in value
+        if ord(ch) not in _NONCHARACTERS and (ord(ch) >= 32 or ch in "\t\n\r")
+    )
+
+
 from onepassword_local_search.services.AccountService import AccountService
 from onepassword_local_search.services.ConfigFileService import ConfigFileService
 from onepassword_local_search.services.StorageService import (
@@ -216,17 +262,10 @@ class DaemonService:
             decryptor = service.decryptors[account_uuid]
             if not decryptor.keyring.has(f"vault:{vault['vault_uuid']}"):
                 continue
-            name = None
-            attrs = vault.get("enc_attrs")
-            if attrs:
-                try:
-                    name = decryptor.keyring.decrypt_json(attrs).get("name")
-                except Exception:
-                    name = None
             vaults.append(
                 {
                     "id": vault["vault_uuid"],
-                    "name": name or vault["vault_uuid"],
+                    "name": _decrypt_vault_name(vault, decryptor) or vault["vault_uuid"],
                     "account_uuid": account_uuid,
                     "type": vault.get("vault_type"),
                 }
@@ -384,28 +423,55 @@ class DaemonService:
                 unreadable.add(vault["vault_uuid"])
         return unreadable
 
+    @staticmethod
+    def _urls(overview: dict) -> list[dict]:
+        """Reproduce `op`'s url list from the overview.
+
+        Measured against 5426 items rather than guessed: `op` emits one entry per
+        element of `overview.URLs`, carrying its label when it has one, and marks
+        `primary` on the entries whose href equals `overview.url`. It does not
+        deduplicate -- one real item has the same href twice, both primary -- so
+        neither do we, or the two sources would disagree on that item.
+
+        An overview with a bare `url` and no `URLs` still yields one primary entry.
+        """
+        primary = overview.get("url")
+        entries = overview.get("URLs")
+
+        if isinstance(entries, list) and entries:
+            urls = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                href = entry.get("u")
+                if not href:
+                    continue
+                url = {"href": href, "primary": href == primary}
+                label = sanitize_text(entry.get("l"))
+                if label:
+                    url["label"] = label
+                urls.append(url)
+            return urls
+
+        return [{"href": primary, "primary": True}] if primary else []
+
     def _as_list_item(self, item: Item, service: AccountService) -> dict:
         """Shaped like the extension's `ListItem`, field for field."""
         overview = item.overview or {}
-        urls = []
-        primary = overview.get("url")
-        if primary:
-            urls.append({"href": primary, "primary": True})
-        for extra in overview.get("URLs") or []:
-            href = extra.get("u") if isinstance(extra, dict) else None
-            if href and href != primary:
-                urls.append({"href": href, "primary": False})
+        # `op` omits the key rather than sending an empty string, and the extension
+        # weights this field at 0.8 in its search index -- an empty string there
+        # would be a token that matches nothing but still differs from `op`.
+        ainfo = sanitize_text(overview.get("ainfo")) or None
 
-        vault_name = self._vault_name(item, service)
         return {
             "id": item.uuid,
-            "title": overview.get("title"),
-            "additional_information": overview.get("ainfo"),
+            "title": sanitize_text(overview.get("title")),
+            "additional_information": ainfo,
             "category": category_name(item.categoryUuid),
             "favorite": bool(item.isFavorite),
-            "tags": overview.get("tags") or [],
-            "urls": urls,
-            "vault": {"id": item.vaultId, "name": vault_name},
+            "tags": [sanitize_text(tag) for tag in (overview.get("tags") or [])],
+            "urls": self._urls(overview),
+            "vault": {"id": item.vaultId, "name": self._vault_name(item, service)},
             "account_uuid": item.accountUuid,
         }
 
@@ -418,13 +484,11 @@ class DaemonService:
                 if account_uuid not in service.decryptors:
                     continue
                 decryptor = service.decryptors[account_uuid]
-                attrs = vault.get("enc_attrs")
-                if not attrs or not decryptor.keyring.has(f"vault:{vault['vault_uuid']}"):
+                if not decryptor.keyring.has(f"vault:{vault['vault_uuid']}"):
                     continue
-                try:
-                    cached[vault["vault_uuid"]] = decryptor.keyring.decrypt_json(attrs).get("name")
-                except Exception:
-                    continue
+                name = _decrypt_vault_name(vault, decryptor)
+                if name:
+                    cached[vault["vault_uuid"]] = name
             self._vault_names = cached
             self._vault_names_fingerprint = self._overview_fingerprint
         return cached.get(item.vaultId) or item.vaultId

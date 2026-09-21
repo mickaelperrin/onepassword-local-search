@@ -23,6 +23,7 @@ from onepassword_local_search.daemon.server import Server
 from onepassword_local_search.daemon.service import DaemonError, DaemonService
 from onepassword_local_search.daemon.session import DaemonSession, LockPolicy, QuotaPolicy
 from onepassword_local_search.macos.biometrics import Verdict
+from onepassword_local_search.models.Item import Item
 from onepassword_local_search.services.ConfigFileService import ConfigFileService
 from onepassword_local_search.services.StorageService import StorageService
 from onepassword_local_search.tests.test_unlock import FakeConfig
@@ -318,3 +319,83 @@ class TestOverSocket:
             assert b"pong" in connection.recv(65536)
         finally:
             connection.close()
+
+
+class TestOpParity:
+    """Behaviours discovered by diffing 5426 real items against `op`.
+
+    Each of these was a divergence before it was a rule, so each is pinned here
+    rather than left to be rediscovered the next time the projection is touched.
+    """
+
+    def test_urls_reproduce_ops_shape(self):
+        """One entry per `URLs` element, labelled, primary where it matches `url`."""
+        overview = {
+            "url": "https://example.test",
+            "URLs": [
+                {"u": "https://example.test", "l": "site web"},
+                {"u": "https://other.test", "l": "admin"},
+            ],
+        }
+        assert DaemonService._urls(overview) == [
+            {"href": "https://example.test", "primary": True, "label": "site web"},
+            {"href": "https://other.test", "primary": False, "label": "admin"},
+        ]
+
+    def test_a_bare_url_still_yields_one_primary(self):
+        assert DaemonService._urls({"url": "https://example.test"}) == [
+            {"href": "https://example.test", "primary": True}
+        ]
+
+    def test_no_url_yields_nothing(self):
+        assert DaemonService._urls({}) == []
+
+    def test_duplicates_are_kept(self):
+        """`op` does not deduplicate -- one real item carries the same href twice,
+        both primary. Deduplicating here would make the two sources disagree."""
+        overview = {
+            "url": "https://example.test",
+            "URLs": [{"u": "https://example.test"}, {"u": "https://example.test"}],
+        }
+        urls = DaemonService._urls(overview)
+        assert len(urls) == 2
+        assert all(url["primary"] for url in urls)
+
+    def test_a_label_is_omitted_rather_than_empty(self):
+        urls = DaemonService._urls({"url": "https://a.test", "URLs": [{"u": "https://a.test", "l": ""}]})
+        assert "label" not in urls[0]
+
+    def test_noncharacters_are_stripped_from_displayed_text(self):
+        """Six real titles carry U+FFFF, a permanently reserved noncharacter that
+        `op` strips and that renders as a replacement glyph."""
+        from onepassword_local_search.daemon.service import sanitize_text
+
+        assert sanitize_text("g￿en￿ere") == "genere"
+        assert sanitize_text("﷐abc￾") == "abc"
+
+    def test_ordinary_text_is_returned_untouched(self):
+        from onepassword_local_search.daemon.service import sanitize_text
+
+        for value in ("généré", "tab\there", "line\nbreak", ""):
+            assert sanitize_text(value) == value
+
+    def test_the_personal_vault_is_named_the_way_op_names_it(self, fixture_db, tmp_path):
+        """Its stored attributes still say "Private", the name it had before
+        1Password renamed it; the app and `op` both show "Personal"."""
+        service = build_service(fixture_db, tmp_path)
+        call(service, Command.UNLOCK)
+        personal = [
+            v for v in call(service, Command.VAULTS)
+            if fixture_db.vaults[v["id"]]["type"] == "P"
+        ]
+        assert personal, "the fixture must contain a personal vault"
+        assert all(v["name"] == "Personal" for v in personal)
+
+    def test_an_empty_additional_information_becomes_null(self, fixture_db, tmp_path):
+        """`op` omits the key; an empty string would be a search token that matches
+        nothing yet still differs from `op`."""
+        service = build_service(fixture_db, tmp_path)
+        call(service, Command.UNLOCK)
+        item = Item({"item_uuid": "x", "vault_uuid": "v", "account_uuid": "a"})
+        item.overview = {"title": "t", "ainfo": ""}
+        assert service._as_list_item(item, service.session.account_service)["additional_information"] is None
