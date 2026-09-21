@@ -24,14 +24,39 @@ authorise a terminal, and each carries its own window, quota and audit trail.
 
 from __future__ import annotations
 
+import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 
 #: Aligned on 1Password's own CLI authorisation policy, deliberately.
+#:
+#: Both are overridable, because this is the honest lever for "I am asked too
+#: often" -- the dishonest one being to store the master password. Raising the hard
+#: TTL widens the window in which a live process holds the keys; it does not create
+#: a secret at rest. Storing the password would, and next to the Secret Key that
+#: already sits in `~/.op/config` in the clear that would turn one disk read into a
+#: full account takeover rather than local decryption.
 DEFAULT_IDLE_TTL_S = 10 * 60
 DEFAULT_HARD_TTL_S = 12 * 60 * 60
+
+
+def _seconds_from_env(name: str, default: float) -> float:
+    """Read a TTL from the environment, ignoring anything that is not a number.
+
+    A malformed value falls back to the default rather than raising: a typo in a
+    launchd plist must not leave the daemon unable to start, and must certainly not
+    be read as "no limit".
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 #: Normal use is one to three secrets per window; these leave generous headroom
 #: while still turning a bulk read into something loud.
@@ -57,8 +82,12 @@ class QuotaPolicy:
 
 @dataclass
 class LockPolicy:
-    idle_ttl_s: float = DEFAULT_IDLE_TTL_S
-    hard_ttl_s: float = DEFAULT_HARD_TTL_S
+    idle_ttl_s: float = field(
+        default_factory=lambda: _seconds_from_env("OP_LOCAL_IDLE_TTL", DEFAULT_IDLE_TTL_S)
+    )
+    hard_ttl_s: float = field(
+        default_factory=lambda: _seconds_from_env("OP_LOCAL_HARD_TTL", DEFAULT_HARD_TTL_S)
+    )
     quota: QuotaPolicy = field(default_factory=QuotaPolicy)
 
 

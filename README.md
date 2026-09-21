@@ -57,6 +57,29 @@ retyping a master password every ten minutes -- more friction than `op`, not les
 Ten idle minutes, or waking from sleep, drop back to *unauthorized*. Twelve hours,
 an explicit `op-local lock`, or stopping the daemon discard the keys entirely.
 
+Both windows are configurable through `OP_LOCAL_IDLE_TTL` and `OP_LOCAL_HARD_TTL`,
+in seconds. This is the honest lever if you are asked for your master password too
+often: widening the window means a live process holds its keys longer, and nothing
+is written down.
+
+### Why the master password is not stored
+
+It could be. A plain keychain item works from here -- but only a plain one: an
+unbundled, ad-hoc-signed process has no keychain-access-group entitlement, so it
+cannot own an item protected by Touch ID (`errSecMissingEntitlement`, measured).
+The password would sit there readable, with no prompt, by anything running as you.
+
+That is worse than it sounds, because of what is already on the disk. The Secret
+Key is in `~/.op/config` in the clear -- that is how local derivation works at all.
+1Password's design rests on its two secrets living in different places: the Secret
+Key on the device, the password in your head. Putting both on the same disk turns
+one file read into signing in to the account from anywhere -- changing the
+password, adding devices, reading vaults that never synced here, locking you out.
+
+The daemon's worst case today is the Master Unlock Key in the memory of a running
+process: local decryption of already-synced data, gone at reboot. Those are not the
+same failure, and the difference is the reason for the choice.
+
 **Time alone bounds nothing.** An open window permits unlimited reads, so three
 further controls apply:
 

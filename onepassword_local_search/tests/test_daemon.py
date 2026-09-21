@@ -334,3 +334,31 @@ class _FakeAccountService:
 
     def lock(self) -> None:
         self.decryptors = {}
+
+
+class TestConfigurableTtls:
+    """The honest answer to "I am asked too often".
+
+    Widening the window means a live process holds its keys longer; it does not
+    create a secret at rest, which is what storing the master password would do.
+    """
+
+    def test_defaults_apply_without_configuration(self, monkeypatch):
+        monkeypatch.delenv("OP_LOCAL_IDLE_TTL", raising=False)
+        monkeypatch.delenv("OP_LOCAL_HARD_TTL", raising=False)
+        policy = LockPolicy()
+        assert policy.idle_ttl_s == 10 * 60
+        assert policy.hard_ttl_s == 12 * 60 * 60
+
+    def test_the_environment_overrides_them(self, monkeypatch):
+        monkeypatch.setenv("OP_LOCAL_IDLE_TTL", "120")
+        monkeypatch.setenv("OP_LOCAL_HARD_TTL", "86400")
+        policy = LockPolicy()
+        assert policy.idle_ttl_s == 120
+        assert policy.hard_ttl_s == 86400
+
+    @pytest.mark.parametrize("bad", ["", "abc", "-1", "0"])
+    def test_a_malformed_value_falls_back_rather_than_disabling_the_limit(self, monkeypatch, bad):
+        """A typo in a launchd plist must never be read as "no limit"."""
+        monkeypatch.setenv("OP_LOCAL_HARD_TTL", bad)
+        assert LockPolicy().hard_ttl_s == 12 * 60 * 60
