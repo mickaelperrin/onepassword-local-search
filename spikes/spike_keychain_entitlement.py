@@ -17,11 +17,23 @@ The kill is the informative one: the system refuses the entitlement outright rat
 than degrading, because an Apple Development identity needs a provisioning profile
 authorising it and there was none.
 
-The open question this script exists to answer is the next one: a **Developer ID
-Application** certificate validates its team prefix straight from the signature and
-is expected to carry the entitlement with no profile at all. Create one (Xcode ->
-Settings -> Accounts -> Manage Certificates -> + -> Developer ID Application), then
-run this. It tries every identity it finds and reports which combination works.
+A Developer ID Application certificate was then created and measured too. It fails
+identically -- and so does a real `.app` bundle signed with it. Cumulatively:
+
+    certificate type   Apple Development and Developer ID    both killed
+    packaging          bare Mach-O and real .app bundle      both killed
+    without the entitlement                                  -34018, runs fine
+
+Eliminating the certificate and the packaging leaves one authorising mechanism:
+an embedded **provisioning profile**. On macOS `keychain-access-groups` is a
+restricted entitlement whose access group has to be validated against a registered
+App ID, and the profile is what carries that validation. So the remaining path is:
+register the App ID, create a Developer ID provisioning profile for it, drop it at
+`Contents/embedded.provisionprofile`, then sign. All of it needs the paid
+membership, and none of it is a code change.
+
+This script tries every identity in the keychain, bare and bundled, and reports
+which combination works. A line reading OK is the answer.
 
 Nothing is left behind: every probe item is deleted, and the build goes to a
 temporary directory.
@@ -117,6 +129,22 @@ def run_probe(binary: Path, group: str = "") -> str:
     return (result.stdout or result.stderr).strip() or f"exit {result.returncode}"
 
 
+def _make_bundle(workdir: Path, binary: Path) -> Path:
+    """Wrap the probe in a minimal .app, to rule packaging in or out."""
+    bundle = workdir / "Probe.app"
+    macos = bundle / "Contents" / "MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, macos / "probe")
+    (bundle / "Contents" / "Info.plist").write_text(
+        INFO_PLIST.replace("fr.dkod.op-local.probe", "fr.dkod.op-local.probe").replace(
+            "</dict>",
+            "  <key>CFBundleExecutable</key><string>probe</string>\n"
+            "  <key>CFBundlePackageType</key><string>APPL</string>\n</dict>",
+        )
+    )
+    return bundle
+
+
 def main() -> int:
     if not shutil.which("swiftc"):
         print("swiftc is required (install the Xcode command line tools)", file=sys.stderr)
@@ -167,10 +195,31 @@ def main() -> int:
                 check=False, capture_output=True,
             )
             print(f"    keychain-access-groups={group} : {run_probe(binary, group)}")
+
+            # A real bundle, in case entitlement validation needs one. It does not:
+            # measured, this is killed exactly like the bare binary.
+            bundled = _make_bundle(workdir, binary)
+            (workdir / "ent.plist").write_text(
+                ENTITLEMENTS.replace("%GROUP%", f"{team}.fr.dkod.op-local.probe")
+            )
+            subprocess.run(
+                ["codesign", "--force", "--deep", "--sign", digest, "--entitlements",
+                 str(workdir / "ent.plist"), "--options", "runtime", str(bundled)],
+                check=False, capture_output=True,
+            )
+            executable = bundled / "Contents" / "MacOS" / "probe"
+            verdict = run_probe(executable, f"{team}.fr.dkod.op-local.probe")
+            print(f"    same, inside a real .app bundle : {verdict}")
+            profile = bundled / "Contents" / "embedded.provisionprofile"
+            print(f"    embedded provisioning profile : {'present' if profile.exists() else 'ABSENT'}")
             print()
 
         print("A line reading OK means the Master Unlock Key could be stored behind")
         print("Touch ID with that identity, and the master password stops being typed.")
+        print()
+        print("All KILLED and no OK means the entitlement is still unauthorised. The")
+        print("remaining step is an embedded provisioning profile for a registered App")
+        print("ID -- a portal exercise, not a code change.")
         return 0
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
