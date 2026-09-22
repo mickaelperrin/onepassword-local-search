@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from os import environ
 from pathlib import Path
 from platform import system
@@ -75,7 +76,38 @@ class StorageService:
         self.database_path = Path(database_path or self.guess_database_path())
         if not self.database_path.is_file():
             raise ManagedException(f"1Password database not found at {self.database_path}")
-        self.connection, self.access_mode = self._connect(self.database_path)
+        self.access_mode: str | None = None
+        # One connection per thread, never one shared by all. See `connection`.
+        self._local = threading.local()
+        self._connections: list[sqlite3.Connection] = []
+        self._connections_lock = threading.Lock()
+        # Opened eagerly on the constructing thread, so a database that cannot be
+        # opened at all still fails here rather than on the first read.
+        self._open_for_this_thread()
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """This thread's connection, opened on first use.
+
+        Per thread, and the reason is a crash, not a style preference. The daemon
+        serves each request on an `asyncio.to_thread` worker. With one connection
+        shared by all of them, `_reconnect` on one thread closed the connection
+        another thread was in the middle of stepping -- a SIGSEGV at 0x50 in
+        `sqlite3_step` on the live daemon, which then came back from launchd with
+        no keys. A thread can now only ever close its own connection, which no other
+        thread is using.
+        """
+        connection = getattr(self._local, "connection", None)
+        if connection is None:
+            connection = self._open_for_this_thread()
+        return connection
+
+    def _open_for_this_thread(self) -> sqlite3.Connection:
+        connection, self.access_mode = self._connect(self.database_path)
+        self._local.connection = connection
+        with self._connections_lock:
+            self._connections.append(connection)
+        return connection
 
     @staticmethod
     def guess_database_path() -> str:
@@ -134,11 +166,19 @@ class StorageService:
         docstring already says callers are expected to close between full scans; the
         daemon holds one for its whole lifetime, which is precisely how it met this.
         """
-        try:
-            self.connection.close()
-        except sqlite3.Error:
-            pass
-        self.connection, self.access_mode = self._connect(self.database_path)
+        # Only this thread's connection: see `connection` for the crash that
+        # closing a shared one caused.
+        stale = getattr(self._local, "connection", None)
+        if stale is not None:
+            try:
+                stale.close()
+            except sqlite3.Error:
+                pass
+            with self._connections_lock:
+                if stale in self._connections:
+                    self._connections.remove(stale)
+            self._local.connection = None
+        self._open_for_this_thread()
 
     def _execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
         """The single door every read goes through, so every read survives a reset.
@@ -158,7 +198,19 @@ class StorageService:
             return self.connection.execute(sql, parameters)
 
     def close(self) -> None:
-        self.connection.close()
+        """Close every thread's connection.
+
+        The one place a connection is closed from a thread that may not own it, and
+        it is safe only because it runs at shutdown, once no request is in flight.
+        """
+        with self._connections_lock:
+            connections, self._connections = self._connections, []
+        for connection in connections:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+        self._local = threading.local()
 
     def __enter__(self) -> "StorageService":
         return self

@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -88,6 +90,63 @@ class TestSurvivingAWalReset:
             storage._execute("CREATE TABLE uuid_mapping (op_uuid TEXT)")
 
         assert storage.connection is before
+
+
+#: Run in a child process on purpose. The failure this guards against is not an
+#: exception but a segfault inside libsqlite3, and a segfault in the test runner's own
+#: process would take the whole suite down with it instead of failing one test.
+CONCURRENT_RECONNECTS = r"""
+import sys, threading
+from onepassword_local_search.services.StorageService import StorageService
+
+storage = StorageService(sys.argv[1])
+failures = []
+
+def worker():
+    try:
+        for i in range(400):
+            storage.get_accounts()
+            storage.get_vaults()
+            if i % 5 == 0:
+                storage._reconnect()
+    except Exception as error:
+        failures.append(repr(error))
+
+threads = [threading.Thread(target=worker) for _ in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(len(failures), failures[:3])
+sys.exit(1 if failures else 0)
+"""
+
+
+class TestConcurrentThreads:
+    """The daemon serves each request on an `asyncio.to_thread` worker.
+
+    With one connection shared by every worker, a reconnection triggered on one
+    thread closed the connection another thread was in the middle of stepping. On
+    the live daemon that was a SIGSEGV at 0x50 in `sqlite3_step`, 42 seconds after
+    a wake from sleep -- when 1Password resynchronises hard and Raycast mounts with
+    `status` and `items` in flight at once. The process died, launchd restarted it
+    without keys, and it came back locked.
+    """
+
+    def test_a_reconnection_on_one_thread_never_breaks_a_read_on_another(self, fixture_db):
+        result = subprocess.run(
+            [sys.executable, "-c", CONCURRENT_RECONNECTS, str(fixture_db.path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+        killed = f" (killed by signal {-result.returncode})" if result.returncode < 0 else ""
+        assert result.returncode == 0, (
+            f"exit {result.returncode}{killed}\n"
+            f"stdout: {result.stdout}\n"
+            f"stderr: {result.stderr[-1500:]}"
+        )
 
 
 class TestSchemaGuard:
