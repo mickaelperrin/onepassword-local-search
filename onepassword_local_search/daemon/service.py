@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,6 +35,7 @@ from onepassword_local_search.daemon.protocol import (
 from onepassword_local_search.daemon.session import DaemonSession, QuotaExceeded, State
 from onepassword_local_search.exceptions.ManagedException import ManagedException
 from onepassword_local_search.macos.biometrics import ABANDON_POLL_S, Biometrics
+from onepassword_local_search.macos.enclave import Enclave
 from onepassword_local_search.macos.prompt import PromptCancelled, ask_password
 from onepassword_local_search.models.Item import Item
 from onepassword_local_search.models.categories import category_name
@@ -125,6 +128,17 @@ class DaemonError(Exception):
         self.message = message
 
 
+@dataclass
+class _SealOutcome:
+    """What opening the seal gave: accounts reopened, their keys, and how old the seal is."""
+
+    attempted: bool = False
+    age: float = 0.0
+    dropped: bool = False
+    results: list = dataclass_field(default_factory=list)
+    working: dict = dataclass_field(default_factory=dict)
+
+
 class DaemonService:
     def __init__(
         self,
@@ -136,6 +150,7 @@ class DaemonService:
         biometrics: Biometrics | None = None,
         password_prompt: Callable[[str], str] | None = None,
         unlock_chains_path: Path | None = None,
+        enclave=None,
     ) -> None:
         self.storage = storage or StorageService()
         self.config = config or ConfigFileService()
@@ -146,6 +161,9 @@ class DaemonService:
         self.password_prompt = password_prompt or ask_password
         # Read at every unlock, so a chain added with the CLI needs no restart.
         self.unlock_chains_path = unlock_chains_path or paths.unlock_chains_path()
+        # What survives a restart: the typed accounts' keys, sealed to the Secure Enclave.
+        self.enclave = enclave if enclave is not None else Enclave(paths.state_dir(), paths.runtime_dir())
+        self._restore_lock = threading.Lock()
         self._overviews: dict[str, Item] = {}
         self._overview_fingerprint: tuple | None = None
         # One authorisation gate per client: its concurrent requests share one prompt.
@@ -192,6 +210,11 @@ class DaemonService:
 
     def _require_authorization(self, client_name: str, abandoned: threading.Event | None = None) -> None:
         state = self.session.state_for(client_name)
+        if state is State.LOCKED:
+            # After a restart, the first request that finds the daemon locked reopens
+            # it on one Touch ID -- no ⌘U, no password.
+            self._restore_quietly(client_name, abandoned)
+            state = self.session.state_for(client_name)
         if state is State.LOCKED:
             raise DaemonError(
                 ErrorCode.LOCKED,
@@ -268,6 +291,7 @@ class DaemonService:
             "biometry": self.biometrics.strategy_name,
             "biometry_usable": self.biometrics.usable,
             "generation": self._generation(),
+            "sealed_until": self._sealed_until(),
             "version": __version__,
         }
 
@@ -278,26 +302,125 @@ class DaemonService:
         Only then the master password, once per account -- they are not assumed
         to share one, because on the machine this was built for they do not.
         """
-        if self.biometrics.usable:
-            verdict = self.biometrics.authenticate(
-                "unlock op-local", abandoned=getattr(self._request, "abandoned", None)
-            )
-            if not verdict.ok:
-                raise DaemonError(ErrorCode.BIOMETRY_FAILED, verdict.detail or "refused")
-
+        abandoned = getattr(self._request, "abandoned", None)
         try:
             self.storage.assert_schema()
         except UnsupportedSchemaError as exc:
             raise DaemonError(ErrorCode.UNSUPPORTED_SCHEMA, str(exc)) from exc
 
         accounts = AccountService(self.storage, self.config, password_provider=self._ask)
-        wanted = params.get("accounts")
+        seal = self._reopen_from_seal(accounts, abandoned)
+
+        # The seal's Touch ID already proved presence, and a seal that was tried and
+        # failed leaves a password to type, which proves it better. Only with no seal
+        # at all does the old order stand: biometry first, cheap to refuse.
+        if not seal.attempted and self.biometrics.usable:
+            verdict = self.biometrics.authenticate("unlock op-local", abandoned=abandoned)
+            if not verdict.ok:
+                raise DaemonError(ErrorCode.BIOMETRY_FAILED, verdict.detail or "refused")
+
         chains = load_unlock_chains(self.unlock_chains_path)
+        typed: dict[str, bytes] = {}
         try:
-            results = accounts.unlock_interactively(wanted, chains=chains)
+            opened = accounts.unlock_interactively(
+                params.get("accounts"), chains=chains, on_muk=typed.__setitem__
+            )
         except PromptCancelled as exc:
             raise DaemonError(ErrorCode.LOCKED, str(exc)) from exc
+        results = seal.results + opened
 
+        self._audit_chained(client_name, results, chains)
+        self._reseal(seal, typed)
+
+        if any(r.ok for r in results):
+            self.session.adopt(accounts, age_s=0.0 if typed else seal.age)
+            self.session.authorize(client_name)
+            self._invalidate_overviews()
+
+        return {
+            "accounts": [
+                {
+                    "account_uuid": r.account_uuid,
+                    "email": r.email,
+                    "status": r.status,
+                    "via": "enclave" if r.from_seal else "chain" if r.chained_from else "password",
+                    "detail": r.detail,
+                    "vaults_opened": r.vaults_opened,
+                    "vaults_skipped": len(r.vaults_skipped),
+                }
+                for r in results
+            ]
+        }
+
+    def _sealed_until(self) -> float | None:
+        sealed_at = self.enclave.sealed_at()
+        return sealed_at + self.session.policy.hard_ttl_s if sealed_at is not None else None
+
+    def _reopen_from_seal(self, accounts: AccountService, abandoned) -> "_SealOutcome":
+        """Reopen what the Secure Enclave keeps, on one Touch ID."""
+        sealed_at = self.enclave.sealed_at()
+        if sealed_at is None:
+            return _SealOutcome()
+        age = time.time() - sealed_at
+        if age < 0 or age > self.session.policy.hard_ttl_s:
+            # The fifteen-day cadence: past the hard limit the seal is destroyed
+            # unopened, and the master password comes back on schedule.
+            self.enclave.forget()
+            return _SealOutcome()
+        kept = self.enclave.open(abandoned)
+        if not kept:
+            return _SealOutcome(attempted=True, age=age)
+        outcome = _SealOutcome(attempted=True, age=age)
+        for account_uuid, muk in kept.items():
+            result = accounts.unlockService.unlock_account_with_muk(account_uuid, muk)
+            if result.ok:
+                result.from_seal = True
+                accounts.adopt(result)
+                outcome.results.append(result)
+                outcome.working[account_uuid] = muk
+        if len(outcome.working) < len(kept):
+            # A key its account has outgrown: its master password was changed. The
+            # seal goes; the password typed next seals again.
+            self.enclave.forget()
+            outcome.dropped = True
+        return outcome
+
+    def _reseal(self, seal: "_SealOutcome", typed: dict[str, bytes]) -> None:
+        """What was typed is what gets sealed, and a typed password restarts the clock."""
+        if typed:
+            self.enclave.seal({**seal.working, **typed}, time.time())
+        elif seal.dropped and seal.working:
+            self.enclave.seal(seal.working, time.time() - seal.age)
+
+    def _restore_quietly(self, client_name: str, abandoned) -> None:
+        """Reopen a locked daemon from its seal without asking for anything else."""
+        if self.enclave.sealed_at() is None:
+            return
+        if not self._acquire_unless_abandoned(self._restore_lock, abandoned):
+            return
+        try:
+            if self.session.has_keys:
+                return  # a concurrent request got there first
+            try:
+                self.storage.assert_schema()
+            except UnsupportedSchemaError:
+                return
+            accounts = AccountService(self.storage, self.config, password_provider=self._ask)
+            seal = self._reopen_from_seal(accounts, abandoned)
+            if not seal.results:
+                return
+            chains = load_unlock_chains(self.unlock_chains_path)
+            opened = accounts.unlock_interactively(chains=chains, ask=False)
+            self._audit_chained(client_name, seal.results + opened, chains)
+            self._reseal(seal, {})
+            self.session.adopt(accounts, age_s=seal.age)
+            # The enclave's Touch ID is this client's proof of presence.
+            self.session.authorize(client_name)
+            self._invalidate_overviews()
+        finally:
+            self._restore_lock.release()
+
+    def _audit_chained(self, client_name: str, results, chains) -> None:
         for result in results:
             if result.chained_from:
                 # A master password read out of an item is a secret read like any
@@ -310,30 +433,12 @@ class DaemonService:
                     account_uuid=result.account_uuid,
                 )
 
-        if any(r.ok for r in results):
-            self.session.adopt(accounts)
-            self.session.authorize(client_name)
-            self._invalidate_overviews()
-
-        return {
-            "accounts": [
-                {
-                    "account_uuid": r.account_uuid,
-                    "email": r.email,
-                    "status": r.status,
-                    "via": "chain" if r.chained_from else "password",
-                    "detail": r.detail,
-                    "vaults_opened": r.vaults_opened,
-                    "vaults_skipped": len(r.vaults_skipped),
-                }
-                for r in results
-            ]
-        }
-
     def _ask(self, email: str) -> str:
         return self.password_prompt(email)
 
     def _cmd_lock(self, params: dict, client_name: str) -> dict:
+        # An explicit lock means "forget": the seal goes too, or a restart would undo it.
+        self.enclave.forget()
         self.session.lock()
         self._invalidate_overviews()
         return {"locked": True}

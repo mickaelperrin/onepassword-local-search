@@ -19,7 +19,7 @@ raw `InvalidTag`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Callable, Literal
 
 from cryptography.exceptions import InvalidTag
 
@@ -47,6 +47,9 @@ UnlockStatus = Literal[
     "no_secret_key",
     "no_root_keyset",
     "unsupported_kdf",
+    #: A kept Master Unlock Key that no longer opens the account -- its master
+    #: password has been changed in 1Password since the key was sealed.
+    "stale_key",
     "error",
 ]
 
@@ -62,6 +65,8 @@ class AccountUnlockResult:
     vaults_skipped: list[str] = field(default_factory=list)
     #: The item this account's master password was read from, when it was chained.
     chained_from: str | None = None
+    #: Reopened from a key sealed to the Secure Enclave, on a Touch ID.
+    from_seal: bool = False
 
     @property
     def ok(self) -> bool:
@@ -89,7 +94,18 @@ class UnlockService:
                 candidates.append(account)
         return candidates
 
-    def unlock_account(self, account_uuid: str, master_password: str) -> AccountUnlockResult:
+    def unlock_account(
+        self,
+        account_uuid: str,
+        master_password: str,
+        on_muk: Callable[[str, bytes], None] | None = None,
+    ) -> AccountUnlockResult:
+        """Derive the Master Unlock Key and open the account with it.
+
+        `on_muk` receives a copy of the key once it has proven right, which is what lets
+        the daemon seal it to the Secure Enclave and survive a restart on Touch ID alone.
+        It is never called for a wrong password.
+        """
         account = self.storage.get_account(account_uuid)
         if account is None:
             return AccountUnlockResult(
@@ -119,13 +135,42 @@ class UnlockService:
             return AccountUnlockResult(account_uuid, email, "unsupported_kdf", detail=str(exc))
 
         muk = derive_muk(master_password, secret_key, email, params)
+        # Copied before the keyring takes it: the keyring wipes its keys on lock.
+        kept = bytes(muk) if on_muk is not None else None
+        result = self._open(account_uuid, email, keysets, muk, "bad_password", "incorrect master password")
+        if result.ok and kept is not None:
+            on_muk(account_uuid, kept)
+        return result
+
+    def unlock_account_with_muk(self, account_uuid: str, muk: bytes) -> AccountUnlockResult:
+        """Open an account from a Master Unlock Key kept earlier -- no password, no KDF."""
+        account = self.storage.get_account(account_uuid)
+        if account is None:
+            return AccountUnlockResult(
+                account_uuid, "", "error", detail="no such account in the local database"
+            )
+        keysets = self.storage.get_keysets(account_uuid)
+        if not any(ks.get("encryptedBy") == MASTER_KID for ks in keysets):
+            return AccountUnlockResult(
+                account_uuid, account.get("user_email", ""), "no_root_keyset",
+                detail="the account has no root keyset",
+            )
+        return self._open(
+            account_uuid,
+            account.get("user_email", ""),
+            keysets,
+            bytearray(muk),
+            "stale_key",
+            "the kept key no longer opens this account; its master password has likely changed",
+        )
+
+    def _open(self, account_uuid, email, keysets, muk, wrong_status, wrong_detail) -> AccountUnlockResult:
         try:
             keyring = build_keyring(muk, keysets)
         except InvalidTag:
-            # The only expected cause: the master password is wrong.
-            return AccountUnlockResult(
-                account_uuid, email, "bad_password", detail="incorrect master password"
-            )
+            # The only expected cause: the key is wrong -- a mistyped password, or a
+            # kept key its account has outgrown.
+            return AccountUnlockResult(account_uuid, email, wrong_status, detail=wrong_detail)
         except (KdfError, ValueError) as exc:
             return AccountUnlockResult(account_uuid, email, "error", detail=str(exc))
 

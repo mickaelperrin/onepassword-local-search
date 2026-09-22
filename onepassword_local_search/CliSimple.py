@@ -136,7 +136,10 @@ class CliSimple:
         for account in result['accounts']:
             mark = 'ok  ' if account['status'] == 'unlocked' else 'FAIL'
             detail = '' if account['status'] == 'unlocked' else f"  ({account['status']}: {account['detail']})"
-            via = '  (with the password kept in another account)' if account.get('via') == 'chain' else ''
+            via = {
+                'chain': '  (with the password kept in another account)',
+                'enclave': '  (Touch ID, from the Secure Enclave)',
+            }.get(account.get('via'), '')
             print(f"{mark} {account['email']}{detail}{via}")
 
     def lock(self):
@@ -144,7 +147,7 @@ class CliSimple:
 
         try:
             self._client().request('lock')
-            print('locked')
+            print('locked; the Touch ID seal is destroyed too, so the next unlock needs a master password')
         except DaemonUnavailable:
             print('no daemon running; nothing to lock')
 
@@ -164,6 +167,12 @@ class CliSimple:
         if status.get('hard_expires_in') is not None:
             print(f"keys discarded in: {int(status['hard_expires_in'] / 60)}min")
         print(f"secrets left   : {status['secrets_remaining']} of this authorisation")
+        if status.get('sealed_until'):
+            import time as _time
+            until = _time.strftime('%Y-%m-%d %H:%M', _time.localtime(status['sealed_until']))
+            print(f"after a restart: Touch ID, until {until}")
+        else:
+            print("after a restart: master password (nothing sealed)")
         for account in status['accounts']:
             mark = 'unlocked' if account['unlocked'] else 'locked  '
             print(f"  {mark}  {account['email']}")

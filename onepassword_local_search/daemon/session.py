@@ -163,9 +163,14 @@ class DaemonSession:
     def has_keys(self) -> bool:
         return self.account_service is not None and bool(self.account_service.decryptors)
 
-    def adopt(self, account_service) -> None:
+    def adopt(self, account_service, age_s: float = 0.0) -> None:
+        """Take the keys. `age_s` says how long ago they were first unlocked by password.
+
+        Keys reopened from the Secure Enclave keep the anchor of the password that
+        sealed them: restored on day five, they still go on day fifteen, not twenty.
+        """
         self.account_service = account_service
-        self.unlocked_at = self._clock()
+        self.unlocked_at = self._clock() - max(0.0, age_s)
 
     def lock(self) -> None:
         """Forget everything. The only way back is a master password."""

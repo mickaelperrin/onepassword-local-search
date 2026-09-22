@@ -101,6 +101,8 @@ class AccountService:
         self,
         account_uuids: Iterable[str] | None = None,
         chains: dict[str, ChainedUnlock] | None = None,
+        ask: bool = True,
+        on_muk: Callable[[str, bytes], None] | None = None,
     ) -> list[AccountUnlockResult]:
         """Ask for a password per account, since they need not share one.
 
@@ -113,6 +115,11 @@ class AccountService:
         was listed in. Should the stored password not open it -- changed in 1Password,
         item not updated -- it is asked for like any other, never left locked in
         silence.
+
+        An account already open -- reopened from the Secure Enclave -- is left alone.
+        With `ask` false nothing is ever prompted for: what no chain can open stays
+        locked. `on_muk` receives the key of every account whose password was typed,
+        and only those: what was typed is what gets sealed.
         """
         chains = chains or {}
         if self.password_provider is None:
@@ -129,11 +136,15 @@ class AccountService:
 
         results = []
         for account_uuid in targets:
+            if account_uuid in self.decryptors:
+                continue
             result = self._unlock_through(account_uuid, chains[account_uuid]) if account_uuid in chains else None
             if result is None:
+                if not ask:
+                    continue
                 account = self.storage.get_account(account_uuid) or {}
                 password = self.password_provider(account.get("user_email", account_uuid))
-                result = self.unlockService.unlock_account(account_uuid, password)
+                result = self.unlockService.unlock_account(account_uuid, password, on_muk=on_muk)
                 del password
             if result.ok:
                 self.adopt(result)

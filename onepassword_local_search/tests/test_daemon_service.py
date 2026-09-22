@@ -23,6 +23,7 @@ from onepassword_local_search.daemon.server import Server
 from onepassword_local_search.daemon.service import DaemonError, DaemonService
 from onepassword_local_search.daemon.session import DaemonSession, LockPolicy, QuotaPolicy
 from onepassword_local_search.macos.biometrics import Verdict
+from onepassword_local_search.macos.enclave import NoEnclave
 from onepassword_local_search.models.Item import Item
 from onepassword_local_search.services.ConfigFileService import ConfigFileService
 from onepassword_local_search.services.StorageService import StorageService
@@ -45,7 +46,7 @@ class StubBiometrics:
         return Verdict(self.ok, "stub", "" if self.ok else "refused")
 
 
-def build_service(fixture_db, tmp_path, *, policy=None, biometrics=None):
+def build_service(fixture_db, tmp_path, *, policy=None, biometrics=None, enclave=None):
     storage = StorageService(str(fixture_db.path))
     passwords = {a.email: a.master_password for a in fixture_db.accounts}
     service = DaemonService(
@@ -58,6 +59,8 @@ def build_service(fixture_db, tmp_path, *, policy=None, biometrics=None):
         password_prompt=lambda email: passwords[email],
         # Never the real state directory: that one will hold the user's own chains.
         unlock_chains_path=tmp_path / "unlock-chains.json",
+        # Never the real Secure Enclave: every open would wait on a finger.
+        enclave=enclave if enclave is not None else NoEnclave(),
     )
     return service
 

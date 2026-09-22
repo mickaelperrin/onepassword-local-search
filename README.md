@@ -95,6 +95,36 @@ Item *details*, where the passwords are, are decrypted one at a time on demand.
 Only *overviews* -- titles, URLs, tags -- are held in memory, so a search never
 puts thousands of passwords in the process.
 
+### Surviving a restart
+
+Keys in memory die with the process, so a reboot would cost every master password.
+Instead, the key of each account whose password was **typed** is sealed to the
+Secure Enclave: a CryptoKit key that never leaves the chip and cannot be used
+without one of the fingers enrolled when it was made. After a restart, the first
+request that finds the daemon locked opens the seal on a single Touch ID, and the
+accounts reopen -- no master password, no ⌘U.
+
+This needs no provisioning profile. The keychain does -- a biometric item requires
+`keychain-access-groups` -- but the enclave is reached through CryptoKit, and what
+it hands back is an opaque blob the daemon stores itself, next to the ciphertext.
+A small Swift helper is compiled for it on first use; without `swiftc` nothing is
+sealed and a restart costs the passwords, as before.
+
+Three rules keep this from being weaker than what it replaces:
+
+- **The cadence holds.** The seal dies with the hard limit (`--hard-ttl`), counted
+  from the last typed password, not from the last restore; and `op-local lock`
+  destroys it. The master password therefore still comes back on schedule.
+- **Only what was typed is sealed.** An account opened through an unlock chain is
+  reopened through it again.
+- **Nothing fails silently.** A refused Touch ID, a fingerprint added or removed
+  (which invalidates the enclave key) or a master password changed in 1Password
+  all fall back to asking, and the next typed password seals again.
+
+Any process of yours can read the sealed files and ask the enclave; that raises a
+Touch ID prompt you can refuse -- the same exposure the daemon's own
+re-authorisation has.
+
 ### What it does not protect against
 
 Anyone who can read the daemon's memory gets the keys. Socket permissions (0600
@@ -158,6 +188,21 @@ What a pin cannot say is *which* extension is speaking: every Raycast extension
 shares that one backend process. The token, stored in the extension's own
 preferences, which Raycast isolates per extension, is what tells them apart. The
 CLI is not pinnable: an unbundled Python is only ad-hoc signed.
+
+### One password for two accounts
+
+When one account's master password is kept in the other's vault, typing the first
+unlocks both:
+
+```sh
+op-local unlock-chain add --account you@work.example --from-item <uuid>
+op-local unlock-chain list
+```
+
+Whoever holds the first password already holds the second, so this opens nothing
+that was not already open. The stored password is read at unlock, audited without
+its value, and never shown. Should it stop working -- changed in 1Password, item
+not updated -- the account is asked for like any other.
 
 ### Fields
 
