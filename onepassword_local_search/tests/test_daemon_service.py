@@ -40,7 +40,7 @@ class StubBiometrics:
     def usable(self) -> bool:
         return self._usable
 
-    def authenticate(self, reason: str) -> Verdict:
+    def authenticate(self, reason: str, abandoned=None) -> Verdict:
         self.calls += 1
         return Verdict(self.ok, "stub", "" if self.ok else "refused")
 

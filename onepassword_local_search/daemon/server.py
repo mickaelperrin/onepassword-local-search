@@ -21,6 +21,7 @@ import resource
 import signal
 import socket
 import sys
+import threading
 from pathlib import Path
 
 from onepassword_local_search.daemon import paths
@@ -38,6 +39,9 @@ from onepassword_local_search.daemon.service import DaemonError, DaemonService
 log = logging.getLogger("op-local.daemon")
 
 WATCHDOG_INTERVAL_S = 5
+
+#: How often a pending request checks that its client is still connected.
+DEPARTURE_POLL_S = 0.1
 
 #: Minted at startup so the bundled CLI can talk to the daemon without the user
 #: enrolling anything by hand. Kept 0600 beside the socket; anyone who can read it
@@ -114,6 +118,39 @@ class Server:
         self._server: asyncio.AbstractServer | None = None
         self._stopping = asyncio.Event()
 
+    @staticmethod
+    async def _reply(writer: asyncio.StreamWriter, payload: bytes, peer: str) -> bool:
+        """Write one answer. False if the client is no longer there to read it.
+
+        A client that hangs up before its answer is a normal event -- Raycast closes a
+        view, a CLI times out on an unanswered prompt -- not a fault, so it is logged
+        as such rather than as the traceback it used to surface as.
+        """
+        try:
+            writer.write(payload)
+            await writer.drain()
+            return True
+        except (ConnectionResetError, BrokenPipeError):
+            log.info("client %s left before its answer was written", peer)
+            return False
+
+    async def _serve_one(self, request, client_name: str, reader: asyncio.StreamReader) -> tuple:
+        """Run the service off the loop, and tell it if its client leaves meanwhile.
+
+        Neither client -- the extension's nor the CLI's -- half-closes before reading its
+        answer, so an EOF while a request is pending means the client has gone. The
+        reader is only looked at, never read from: nothing that client might still
+        have sent is consumed.
+        """
+        abandoned = threading.Event()
+        work = asyncio.ensure_future(asyncio.to_thread(self.service.handle, request, client_name, abandoned))
+        while not work.done():
+            await asyncio.wait({work}, timeout=DEPARTURE_POLL_S)
+            if not work.done() and reader.at_eof() and not abandoned.is_set():
+                log.info("client %s left while %s was pending; abandoning it", client_name, request.cmd)
+                abandoned.set()
+        return work, abandoned
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = "unknown"
         try:
@@ -125,42 +162,47 @@ class Server:
                 if not line:
                     return
                 if len(line) > MAX_REQUEST_BYTES:
-                    writer.write(encode_error(None, ErrorCode.BAD_REQUEST, "request too large"))
-                    await writer.drain()
+                    await self._reply(writer, encode_error(None, ErrorCode.BAD_REQUEST, "request too large"), peer)
                     return
 
                 try:
                     request = Request.decode(line)
                 except ProtocolError as exc:
-                    writer.write(encode_error(None, exc.code, str(exc)))
-                    await writer.drain()
+                    if not await self._reply(writer, encode_error(None, exc.code, str(exc)), peer):
+                        return
                     continue
 
                 client_name = self.registry.identify(request.token)
                 if client_name is None:
-                    writer.write(
-                        encode_error(
-                            request.id,
-                            ErrorCode.UNTRUSTED_PEER,
-                            "this client is not enrolled; run `op-local client enroll --name <name>`",
-                        )
+                    refusal = encode_error(
+                        request.id,
+                        ErrorCode.UNTRUSTED_PEER,
+                        "this client is not enrolled; run `op-local client enroll --name <name>`",
                     )
-                    await writer.drain()
+                    if not await self._reply(writer, refusal, peer):
+                        return
                     continue
                 peer = client_name
 
+                # The service is synchronous and can block on a Touch ID prompt or on
+                # RSA work, so it runs off the event loop -- one slow client must not
+                # stall every other connection.
+                work, abandoned = await self._serve_one(request, client_name, reader)
+                if abandoned.is_set():
+                    # Nobody is left to read an answer, whatever it is. The outcome is
+                    # still collected, or asyncio reports it as an exception nobody
+                    # retrieved -- the very kind of false alarm this path exists to end.
+                    work.exception()
+                    return
                 try:
-                    # The service is synchronous and can block on a Touch ID
-                    # prompt or on RSA work, so it runs off the event loop -- one
-                    # slow client must not stall every other connection.
-                    result = await asyncio.to_thread(self.service.handle, request, client_name)
-                    writer.write(encode_ok(request.id, result))
+                    answer = encode_ok(request.id, work.result())
                 except DaemonError as exc:
-                    writer.write(encode_error(request.id, exc.code, exc.message))
+                    answer = encode_error(request.id, exc.code, exc.message)
                 except Exception as exc:  # noqa: BLE001 - never leak a traceback to a client
-                    log.exception("unhandled error serving %s", request.cmd)
-                    writer.write(encode_error(request.id, ErrorCode.INTERNAL, str(exc)))
-                await writer.drain()
+                    log.error("unhandled error serving %s", request.cmd, exc_info=exc)
+                    answer = encode_error(request.id, ErrorCode.INTERNAL, str(exc))
+                if not await self._reply(writer, answer, peer):
+                    return
         finally:
             log.debug("client %s disconnected", peer)
             writer.close()

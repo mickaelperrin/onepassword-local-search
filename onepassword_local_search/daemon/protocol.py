@@ -7,6 +7,12 @@ framing needs no escaping of its own.
 
 This module is the single place both projects read. Changing an error code or a
 field name here is a breaking change on the TypeScript side too.
+
+**A client keeps its write side open until it has read its answer.** An EOF while a
+request is pending is taken to mean the client has left, and whatever that request
+was waiting on -- a Touch ID prompt, a place in the queue behind one -- is abandoned.
+Neither client half-closes today; a new one that did would have every prompt it
+raised cancelled the moment it finished sending.
 """
 
 from __future__ import annotations

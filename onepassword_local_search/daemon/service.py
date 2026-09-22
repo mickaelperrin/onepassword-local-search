@@ -14,6 +14,7 @@ passwords out of the process even while the list is instant.
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, Callable
 
@@ -30,7 +31,7 @@ from onepassword_local_search.daemon.protocol import (
 )
 from onepassword_local_search.daemon.session import DaemonSession, QuotaExceeded, State
 from onepassword_local_search.exceptions.ManagedException import ManagedException
-from onepassword_local_search.macos.biometrics import Biometrics
+from onepassword_local_search.macos.biometrics import ABANDON_POLL_S, Biometrics
 from onepassword_local_search.macos.prompt import PromptCancelled, ask_password
 from onepassword_local_search.models.Item import Item
 from onepassword_local_search.models.categories import category_name
@@ -143,22 +144,73 @@ class DaemonService:
         self.password_prompt = password_prompt or ask_password
         self._overviews: dict[str, Item] = {}
         self._overview_fingerprint: tuple | None = None
+        # One authorisation gate per client: its concurrent requests share one prompt.
+        self._gates: dict[str, threading.Lock] = {}
+        self._gates_lock = threading.Lock()
+        # The request being served on this thread may be abandoned; handlers that wait
+        # on a human read it from here rather than through nine handler signatures.
+        self._request = threading.local()
 
     # -- dispatch ------------------------------------------------------------
 
-    def handle(self, request: Request, client_name: str) -> Any:
+    def handle(self, request: Request, client_name: str, abandoned: threading.Event | None = None) -> Any:
+        """Serve one request.
+
+        `abandoned` is set by the transport when the client hangs up. Anything that
+        waits on a human -- a Touch ID prompt, a queue behind one -- stops on it,
+        because a prompt answered for nobody is one the user sat through for nothing.
+        """
         handler = getattr(self, f"_cmd_{request.cmd}", None)
         if handler is None:
             raise DaemonError(ErrorCode.BAD_REQUEST, f"unknown command {request.cmd!r}")
 
-        if request.cmd not in NO_KEYS_REQUIRED:
-            self._require_authorization(client_name)
-        if request.cmd not in NON_REFRESHING:
-            self.session.touch(client_name)
+        self._request.abandoned = abandoned
+        try:
+            if request.cmd not in NO_KEYS_REQUIRED:
+                self._require_authorization(client_name, abandoned)
+            if request.cmd not in NON_REFRESHING:
+                self.session.touch(client_name)
 
-        return handler(request.params, client_name)
+            return handler(request.params, client_name)
+        finally:
+            self._request.abandoned = None
 
-    def _require_authorization(self, client_name: str) -> None:
+    def _gate(self, client_name: str) -> threading.Lock:
+        with self._gates_lock:
+            return self._gates.setdefault(client_name, threading.Lock())
+
+    @staticmethod
+    def _acquire_unless_abandoned(lock: threading.Lock, abandoned: threading.Event | None) -> bool:
+        while not lock.acquire(timeout=ABANDON_POLL_S):
+            if abandoned is not None and abandoned.is_set():
+                return False
+        return True
+
+    def _require_authorization(self, client_name: str, abandoned: threading.Event | None = None) -> None:
+        state = self.session.state_for(client_name)
+        if state is State.LOCKED:
+            raise DaemonError(
+                ErrorCode.LOCKED,
+                "the daemon holds no keys; unlock it with a master password",
+            )
+        if state is State.AUTHORIZED:
+            return
+
+        # One prompt per client, however many of its requests arrive together.
+        # Raycast asks for the items of every account in parallel as it mounts; each
+        # used to raise its own Touch ID, one after the other, where the first proves
+        # exactly what the second would.
+        gate = self._gate(client_name)
+        if not self._acquire_unless_abandoned(gate, abandoned):
+            raise DaemonError(ErrorCode.UNAUTHORIZED, "the client left before presence was proven")
+        try:
+            self._prove_presence(client_name, abandoned)
+        finally:
+            gate.release()
+
+    def _prove_presence(self, client_name: str, abandoned: threading.Event | None) -> None:
+        # Checked again under the gate: whoever held it may just have proven presence
+        # for every request that was waiting behind it.
         state = self.session.state_for(client_name)
         if state is State.LOCKED:
             raise DaemonError(
@@ -170,7 +222,9 @@ class DaemonService:
 
         # Keys are held; only presence has lapsed. This is the cheap path: about
         # a second of Touch ID, no master password.
-        verdict = self.biometrics.authenticate("authorise op-local to read your 1Password items")
+        verdict = self.biometrics.authenticate(
+            "authorise op-local to read your 1Password items", abandoned=abandoned
+        )
         if not verdict.ok:
             if not self.biometrics.usable:
                 raise DaemonError(
@@ -221,7 +275,9 @@ class DaemonService:
         to share one, because on the machine this was built for they do not.
         """
         if self.biometrics.usable:
-            verdict = self.biometrics.authenticate("unlock op-local")
+            verdict = self.biometrics.authenticate(
+                "unlock op-local", abandoned=getattr(self._request, "abandoned", None)
+            )
             if not verdict.ok:
                 raise DaemonError(ErrorCode.BIOMETRY_FAILED, verdict.detail or "refused")
 

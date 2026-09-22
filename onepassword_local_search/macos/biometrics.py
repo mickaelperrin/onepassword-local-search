@@ -32,6 +32,13 @@ POLICY_DEVICE_OWNER = 2
 #: A dialog left open must not wedge the daemon.
 PROMPT_TIMEOUT_S = 60
 
+#: How often a waiting prompt looks at whether its requester is still there. Short
+#: enough that a departed client frees the daemon at once, long enough to cost nothing.
+ABANDON_POLL_S = 0.05
+
+#: What a prompt answers when nobody is left to receive the answer.
+CLIENT_LEFT = "the client left before answering"
+
 
 @dataclass
 class Verdict:
@@ -46,7 +53,13 @@ class Strategy:
     def available(self) -> bool:
         raise NotImplementedError
 
-    def authenticate(self, reason: str) -> Verdict:
+    def authenticate(self, reason: str, abandoned: threading.Event | None = None) -> Verdict:
+        """Prove presence, or stop as soon as `abandoned` is set.
+
+        `abandoned` is set when the client that asked has hung up. A prompt answered
+        for nobody is a prompt the user sat through for nothing -- and, while it is
+        open, one that every other request queues behind.
+        """
         raise NotImplementedError
 
 
@@ -64,7 +77,7 @@ class LocalAuthenticationStrategy(Strategy):
         ok, _ = context.canEvaluatePolicy_error_(self.policy, None)
         return bool(ok)
 
-    def authenticate(self, reason: str) -> Verdict:
+    def authenticate(self, reason: str, abandoned: threading.Event | None = None) -> Verdict:
         try:
             from LocalAuthentication import LAContext
         except ImportError as exc:
@@ -81,8 +94,23 @@ class LocalAuthenticationStrategy(Strategy):
             done.set()
 
         context.evaluatePolicy_localizedReason_reply_(self.policy, reason, reply)
-        if not done.wait(timeout=PROMPT_TIMEOUT_S):
-            return Verdict(False, self.name, f"no answer within {PROMPT_TIMEOUT_S}s")
+        deadline = threading.Event()
+        timer = threading.Timer(PROMPT_TIMEOUT_S, deadline.set)
+        timer.daemon = True
+        timer.start()
+        try:
+            while not done.wait(timeout=ABANDON_POLL_S):
+                if abandoned is not None and abandoned.is_set():
+                    # `invalidate` is what takes the dialog off the screen. Merely
+                    # returning would leave it there, waiting on a finger for an
+                    # answer nobody is waiting for any more.
+                    context.invalidate()
+                    return Verdict(False, self.name, CLIENT_LEFT)
+                if deadline.is_set():
+                    context.invalidate()
+                    return Verdict(False, self.name, f"no answer within {PROMPT_TIMEOUT_S}s")
+        finally:
+            timer.cancel()
         if outcome.get("success"):
             return Verdict(True, self.name)
         error = outcome.get("error")
@@ -103,7 +131,7 @@ class NoBiometryStrategy(Strategy):
     def available(self) -> bool:
         return True
 
-    def authenticate(self, reason: str) -> Verdict:
+    def authenticate(self, reason: str, abandoned: threading.Event | None = None) -> Verdict:
         return Verdict(False, self.name, "no biometric route is available on this machine")
 
 
@@ -136,6 +164,13 @@ class Biometrics:
             )
         return self._chosen
 
-    def authenticate(self, reason: str) -> Verdict:
-        with self._lock:
-            return self._resolve().authenticate(reason)
+    def authenticate(self, reason: str, abandoned: threading.Event | None = None) -> Verdict:
+        # Queued behind another client's dialog, a request whose own client leaves must
+        # leave the queue too, instead of waiting out a prompt that is not its own.
+        while not self._lock.acquire(timeout=ABANDON_POLL_S):
+            if abandoned is not None and abandoned.is_set():
+                return Verdict(False, self.strategy_name, CLIENT_LEFT)
+        try:
+            return self._resolve().authenticate(reason, abandoned=abandoned)
+        finally:
+            self._lock.release()
