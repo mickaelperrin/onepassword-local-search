@@ -7,8 +7,8 @@ controls narrow it further, and neither is sufficient alone:
 Raycast rather than a shell script. That is verified from the peer's *audit
 token*, never from its pid: a pid can be recycled between the connect and the
 check, and that race is a vulnerability class several macOS applications have
-shipped. (Implemented once the peer-identity spike settles what Raycast's worker
-is actually signed as -- until then, enrolment carries the whole weight.)
+shipped. It is opt-in per client -- `op-local client pin` -- and lives in
+`peer_identity`, which also says what the spike measured Raycast to be.
 
 **A bearer token, held in the extension's own preferences**, says it is *this*
 extension. That distinction cannot come from code signing, because every Raycast
@@ -55,8 +55,9 @@ class AlreadyEnrolled(ManagedException):
 class Client:
     name: str
     token_hash: str
-    requirement: str | None = None  # code signing requirement, once measured
+    requirement: str | None = None  # what the connecting process must satisfy
     created_at: str | None = None
+    parent_requirement: str | None = None  # ...and the process that launched it
 
 
 class PeerRegistry:
@@ -79,6 +80,7 @@ class PeerRegistry:
             name: {
                 "token_hash": client.token_hash,
                 "requirement": client.requirement,
+                "parent_requirement": client.parent_requirement,
                 "created_at": client.created_at,
             }
             for name, client in clients.items()
@@ -111,6 +113,24 @@ class PeerRegistry:
         self._save(clients)
         return token
 
+    def pin(self, name: str, pin) -> None:
+        """Bind an enrolled client's token to a program. The token itself is kept, so
+        nothing has to be pasted again."""
+        clients = self._load()
+        if name not in clients:
+            raise KeyError(name)
+        clients[name].requirement = pin.requirement
+        clients[name].parent_requirement = pin.parent_requirement
+        self._save(clients)
+
+    def unpin(self, name: str) -> None:
+        clients = self._load()
+        if name not in clients:
+            raise KeyError(name)
+        clients[name].requirement = None
+        clients[name].parent_requirement = None
+        self._save(clients)
+
     def revoke(self, name: str) -> bool:
         clients = self._load()
         if name not in clients:
@@ -123,7 +143,12 @@ class PeerRegistry:
         return sorted(self._load().values(), key=lambda c: c.name)
 
     def identify(self, token: str | None) -> str | None:
-        """Return the client name a token belongs to, in constant time.
+        """Return the client name a token belongs to, in constant time."""
+        client = self.find(token)
+        return client.name if client else None
+
+    def find(self, token: str | None) -> Client | None:
+        """Return the client a token belongs to, pin included, in constant time.
 
         Compared against every enrolled hash without short-circuiting, so the
         time taken does not reveal how far a guess got.
@@ -131,10 +156,10 @@ class PeerRegistry:
         if not token:
             return None
         candidate = self._hash(token)
-        matched: str | None = None
-        for name, client in self._load().items():
+        matched: Client | None = None
+        for client in self._load().values():
             if hmac.compare_digest(candidate, client.token_hash):
-                matched = name
+                matched = client
         return matched
 
     def is_empty(self) -> bool:

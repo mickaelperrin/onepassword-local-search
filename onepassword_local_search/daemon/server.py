@@ -25,6 +25,7 @@ import threading
 from pathlib import Path
 
 from onepassword_local_search.daemon import paths
+from onepassword_local_search.daemon.peer_identity import PeerVerifier, Pin
 from onepassword_local_search.daemon.peers import PeerRegistry
 from onepassword_local_search.daemon.protocol import (
     ErrorCode,
@@ -117,6 +118,7 @@ class Server:
         self.service = service or DaemonService()
         self.socket_path = socket_path or paths.socket_path()
         self.registry = self.service.peers
+        self.verifier = PeerVerifier()
         self._server: asyncio.AbstractServer | None = None
         self._stopping = asyncio.Event()
 
@@ -174,8 +176,8 @@ class Server:
                         return
                     continue
 
-                client_name = self.registry.identify(request.token)
-                if client_name is None:
+                client = self.registry.find(request.token)
+                if client is None:
                     refusal = encode_error(
                         request.id,
                         ErrorCode.UNTRUSTED_PEER,
@@ -184,6 +186,21 @@ class Server:
                     if not await self._reply(writer, refusal, peer):
                         return
                     continue
+                if client.requirement:
+                    # A pinned token only works from the program it was issued to. Off
+                    # the loop: an uncached check costs up to 11 ms of Security.framework.
+                    verdict = await asyncio.to_thread(
+                        self.verifier.verify,
+                        writer.get_extra_info("socket"),
+                        Pin(client.requirement, client.parent_requirement),
+                    )
+                    if not verdict.ok:
+                        log.warning("refused a request for %s: %s", client.name, verdict.detail)
+                        refusal = encode_error(request.id, ErrorCode.UNTRUSTED_PEER, f"refused: {verdict.detail}")
+                        if not await self._reply(writer, refusal, peer):
+                            return
+                        continue
+                client_name = client.name
                 peer = client_name
 
                 # The service is synchronous and can block on a Touch ID prompt or on

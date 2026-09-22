@@ -99,8 +99,8 @@ puts thousands of passwords in the process.
 
 Anyone who can read the daemon's memory gets the keys. Socket permissions (0600
 in a 0700 directory) and client enrolment raise the bar from "open a unix socket"
-to "run code as you, and extract an enrolled token", but this is defence in
-depth, not a boundary.
+to "run code as you, and extract an enrolled token"; pinning a client raises it to
+"run code inside the pinned program". That is defence in depth, not a boundary.
 
 Memory erasure is best effort. Python's `bytes` are immutable and copies multiply
 through base64 decoding and JSON parsing, so some are unreachable. What actually
@@ -137,9 +137,27 @@ first run; other clients need a token:
 
 ```sh
 op-local client enroll --name raycast   # shown once, store it in the client
+op-local client pin --name raycast --preset raycast
 op-local client list
 op-local client revoke --name raycast
 ```
+
+Enrolling a name that already exists is refused: it would retire the token that
+client holds, silently on its side. `--replace` says that is what you want.
+
+**Pinning** binds a token to the program it was issued to, so a process that has
+read the token still cannot use it. It is checked by code signature, from the
+connecting process's audit token rather than its pid. Raycast needs two
+requirements, because its extensions do not run in `Raycast.app` but in a stock
+Node.js that Raycast downloads: signed by the Node.js Foundation, which anyone can
+download identically signed and run from a terminal. What the terminal copy lacks
+is its parent, so the Raycast pin requires both an official Node.js *and* a parent
+that is `Raycast.app`. The token is kept, so nothing has to be pasted again.
+
+What a pin cannot say is *which* extension is speaking: every Raycast extension
+shares that one backend process. The token, stored in the extension's own
+preferences, which Raycast isolates per extension, is what tells them apart. The
+CLI is not pinnable: an unbundled Python is only ad-hoc signed.
 
 ### Fields
 

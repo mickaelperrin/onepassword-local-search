@@ -48,10 +48,12 @@ class CliSimple:
                                    help='seconds before the keys are discarded and the master password is required again (default 43200)')
 
         action_client = subparsers.add_parser('client', help='manage the clients allowed to connect')
-        action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke'])
+        action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke', 'pin', 'unpin'])
         action_client.add_argument('--name', help='client name, e.g. raycast')
         action_client.add_argument('--replace', action='store_true',
                                    help='re-enrol an existing client: its current token stops working')
+        action_client.add_argument('--preset', choices=['raycast'],
+                                   help='pin: the program the client must connect from')
 
         action_update_mapping = subparsers.add_parser('mapping', help='operations on uuid mapping')
         action_update_mapping.add_argument('subcommand', help='update or list', choices=['list', 'update'])
@@ -195,13 +197,39 @@ class CliSimple:
             token = registry.enroll(self.args.name, replace=self.args.replace)
             print(f'Enrolled {self.args.name}. Paste this token into the client; '
                   f'it is shown once and cannot be recovered:\n\n  {token}\n')
+        elif self.args.subcommand == 'pin':
+            if not self.args.name:
+                raise ManagedException('--name is required')
+            if self.args.preset != 'raycast':
+                raise ManagedException('--preset is required; the only one is raycast')
+            from onepassword_local_search.daemon.peer_identity import raycast_pin
+            try:
+                pin = raycast_pin()
+            except (ImportError, ValueError) as exc:
+                raise ManagedException(f'cannot read Raycast\'s signature: {exc}')
+            try:
+                registry.pin(self.args.name, pin)
+            except KeyError:
+                raise ManagedException(f'{self.args.name} is not enrolled')
+            print(f'{self.args.name} is pinned to Raycast. Its token now only works from Raycast\'s '
+                  f'extension backend -- an official Node.js launched by Raycast.app -- and stays '
+                  f'the same, so nothing has to be pasted again.')
+        elif self.args.subcommand == 'unpin':
+            if not self.args.name:
+                raise ManagedException('--name is required')
+            try:
+                registry.unpin(self.args.name)
+            except KeyError:
+                raise ManagedException(f'{self.args.name} is not enrolled')
+            print(f'{self.args.name} is unpinned: its token works from any program again')
         elif self.args.subcommand == 'revoke':
             if not self.args.name:
                 raise ManagedException('--name is required')
             print('revoked' if registry.revoke(self.args.name) else 'no such client')
         else:
             for entry in registry.list_clients():
-                print(f"{entry.name}\t{entry.created_at or ''}")
+                pinned = 'pinned' if entry.requirement else 'unpinned'
+                print(f"{entry.name}\t{entry.created_at or ''}\t{pinned}")
 
     def version(self):
         return OnePassword.version()
