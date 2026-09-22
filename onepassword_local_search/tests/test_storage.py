@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -147,6 +149,85 @@ class TestConcurrentThreads:
             f"stdout: {result.stdout}\n"
             f"stderr: {result.stderr[-1500:]}"
         )
+
+
+class TestCheckpointsAreNeverPinned:
+    """AC-06: the daemon must never stop 1Password from checkpointing its WAL.
+
+    A reader that keeps a snapshot open stops a checkpoint from reaching the end of
+    the WAL, so the WAL grows without bound -- which the user experiences as 1Password
+    getting slower. Since every request thread now keeps its own connection, the
+    question is whether idle per-thread connections pin anything. A writer here plays
+    1Password: it commits, then asks for a TRUNCATE checkpoint, which reports `busy`
+    whenever any reader still holds a snapshot.
+    """
+
+    @pytest.fixture
+    def live_copy(self, fixture_db, tmp_path):
+        """A WAL-mode copy, so 1Password's writer can be played without touching the
+        session fixture every other test reads."""
+        path = tmp_path / fixture_db.path.name
+        shutil.copy(fixture_db.path, path)
+        # A short busy timeout: a pinned checkpoint must report busy, not wait on it.
+        writer = sqlite3.connect(path, timeout=0.1, isolation_level=None)
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("CREATE TABLE churn (n INTEGER)")
+        yield path, writer
+        writer.close()
+
+    @staticmethod
+    def _sync_and_checkpoint(writer) -> int:
+        """Commit like 1Password does, then checkpoint. Returns SQLite's `busy` flag."""
+        for n in range(50):
+            writer.execute("INSERT INTO churn VALUES (?)", (n,))
+        busy, _log, _checkpointed = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return busy
+
+    def test_a_pinned_snapshot_is_detected(self, live_copy):
+        """The negative control. Without it, a `busy == 0` below would prove nothing:
+        the method has to be shown able to see a pinned snapshot before its silence
+        can mean there is none."""
+        path, writer = live_copy
+        storage = StorageService(str(path))
+        suspended = storage.iter_items()
+        next(suspended)
+
+        assert self._sync_and_checkpoint(writer) == 1
+
+        suspended.close()
+        assert self._sync_and_checkpoint(writer) == 0
+        storage.close()
+
+    def test_idle_connections_on_every_thread_pin_nothing(self, live_copy):
+        path, writer = live_copy
+        storage = StorageService(str(path))
+
+        def serve_a_request():
+            storage.get_accounts()
+            storage.get_vaults()
+            list(storage.iter_items())
+
+        threads = [threading.Thread(target=serve_a_request) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        # Five connections now exist -- one per thread plus the constructor's -- and all
+        # of them stay open, which is the new situation this test exists for.
+        assert len(storage._connections) == 5
+
+        assert self._sync_and_checkpoint(writer) == 0
+        assert path.with_name(path.name + "-wal").stat().st_size == 0
+        storage.close()
+
+    def test_an_abandoned_stream_does_not_pin_the_wal(self, live_copy):
+        path, writer = live_copy
+        storage = StorageService(str(path))
+
+        next(storage.iter_items())
+
+        assert self._sync_and_checkpoint(writer) == 0
+        storage.close()
 
 
 class TestSchemaGuard:
