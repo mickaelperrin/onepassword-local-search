@@ -16,11 +16,36 @@ import stat
 from pathlib import Path
 
 from onepassword_local_search.daemon import paths
-from onepassword_local_search.daemon.protocol import MAX_RESPONSE_BYTES, PROTOCOL_VERSION
+from onepassword_local_search.daemon.protocol import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, Command
 
+#: For a command this client does not know.
 DEFAULT_TIMEOUT_S = 5.0
 #: Unlocking waits on a human: a biometric prompt and up to two typed passwords.
 UNLOCK_TIMEOUT_S = 180.0
+#: Reaching the socket. A dead daemon is found out here, in well under a second.
+CONNECT_TIMEOUT_S = 1.0
+
+#: How long to wait for the answer, per command. Mirrors `TIMEOUTS` in the extension's
+#: `src/v8/daemon/client.ts`, for the same reason and after the same mistake.
+#:
+#: Every command that needs an authorisation can be held up by a Touch ID prompt
+#: raised inside the daemon, which waits on a finger -- so those wait at human scale.
+#: A flat 5 s used to cut them short, and `op-local get` reads an unreachable daemon as
+#: a reason to decrypt locally: a Touch ID answered at second six was dismissed and
+#: followed by a prompt for the master passwords, the very friction the daemon removes.
+#: The failures that must be fast -- no socket, nothing listening -- are caught by
+#: `socket_looks_usable` and by the connect deadline, not by these.
+TIMEOUTS_S = {
+    Command.PING: 1.0,
+    Command.STATUS: 2.0,
+    Command.LOCK: 5.0,
+    Command.ACCOUNTS: 30.0,
+    Command.VAULTS: 30.0,
+    Command.ITEMS: 30.0,
+    Command.GET: 30.0,
+    Command.TOTP: 30.0,
+    Command.UNLOCK: UNLOCK_TIMEOUT_S,
+}
 
 
 class DaemonUnavailable(Exception):
@@ -64,7 +89,7 @@ class DaemonClient:
         self,
         socket_path: Path | None = None,
         token: str | None = None,
-        timeout: float = DEFAULT_TIMEOUT_S,
+        timeout: float | None = None,
     ) -> None:
         self.socket_path = socket_path or paths.socket_path()
         self.timeout = timeout
@@ -82,6 +107,12 @@ class DaemonClient:
     def available(self) -> bool:
         return socket_looks_usable(self.socket_path)
 
+    def budget_for(self, cmd: str) -> float:
+        """How long `cmd` may wait for its answer. A timeout given to the client wins."""
+        if self.timeout is not None:
+            return self.timeout
+        return TIMEOUTS_S.get(cmd, DEFAULT_TIMEOUT_S)
+
     def request(self, cmd: str, params: dict | None = None, timeout: float | None = None):
         payload = json.dumps(
             {
@@ -95,9 +126,12 @@ class DaemonClient:
         ).encode("utf-8") + b"\n"
 
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(timeout or self.timeout)
         try:
+            # Two deadlines, not one: reaching the daemon and being answered by it fail
+            # for different reasons, and the second may be a human not done yet.
+            connection.settimeout(CONNECT_TIMEOUT_S)
             connection.connect(str(self.socket_path))
+            connection.settimeout(timeout or self.budget_for(cmd))
             connection.sendall(payload)
             chunks = []
             size = 0
