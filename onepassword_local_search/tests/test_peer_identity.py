@@ -107,6 +107,80 @@ class TestPeerVerifier:
         assert "com.raycast.macos" in pin.parent_requirement
 
 
+FIRST_TOUCH = r"""
+import sys, threading
+import Foundation, Security  # imported, not resolved: PyObjC resolves a symbol on its first touch
+from onepassword_local_search.daemon import peer_identity
+
+barrier, failures = threading.Barrier(16), []
+
+def first_touch():
+    barrier.wait()
+    try:
+        Security, _NSData, _NSURL = peer_identity._frameworks()
+        Security.SecCodeCopyGuestWithAttributes
+        Security.SecCodeCheckValidity
+    except Exception as exc:
+        failures.append(repr(exc))
+
+threads = [threading.Thread(target=first_touch) for _ in range(16)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(failures)
+sys.exit(1 if failures else 0)
+"""
+
+
+class TestConcurrentFirstChecks:
+    """Found on the live daemon, a minute after pinning Raycast.
+
+    Raycast mounts with several requests at once, so the very first pin checks of a
+    fresh daemon run on several threads together -- and PyObjC resolves Security's
+    symbols lazily, with a `funcmap.pop(name)` two threads can race on. One lost the
+    race with `KeyError: 'SecCodeCopyGuestWithAttributes'`; the exception escaped
+    `verify`, the connection dropped, and the extension fell back to `op` for the rest
+    of its worker.
+    """
+
+    def test_first_touches_from_many_threads_resolve_every_symbol(self):
+        # The race only exists on first touch, so each attempt needs a fresh process.
+        # Measured beforehand: 15 fresh processes out of 30 lost it, 16 threads each.
+        # Twenty attempts miss it on unfixed code about once in a million runs.
+        # (A first version imported Foundation inside each thread; the import lock then
+        # staggered the threads enough to hide the race, and the test passed unfixed.)
+        for attempt in range(20):
+            result = subprocess.run([sys.executable, "-c", FIRST_TOUCH], capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, f"attempt {attempt}: {result.stdout} {result.stderr[-800:]}"
+
+    def test_an_internal_error_is_a_refusal_never_an_exception(self, peer, monkeypatch):
+        verifier = PeerVerifier()
+
+        def broken(*args):
+            raise KeyError("SecCodeCopyGuestWithAttributes")
+
+        monkeypatch.setattr(verifier, "_check", broken)
+
+        verdict = verifier.verify(peer, Pin(OFFICIAL_NODE_REQUIREMENT))
+
+        assert not verdict.ok
+        assert "cannot check" in verdict.detail
+
+    def test_a_refusal_caused_by_an_internal_error_is_not_remembered(self, peer, monkeypatch):
+        """Transient by nature. Cached, it would lock the extension out of the daemon
+        until the backend restarts."""
+        verifier = PeerVerifier()
+        real = verifier._check
+        monkeypatch.setattr(verifier, "_check", lambda *args: (_ for _ in ()).throw(KeyError("x")))
+        pin = Pin(designated_requirement(PYTHON))
+        verifier.verify(peer, pin)
+
+        monkeypatch.setattr(verifier, "_check", real)
+
+        assert verifier.verify(peer, pin).ok
+
+
 class TestPinnedRegistry:
     def test_a_pin_is_kept_with_the_client(self, tmp_path):
         registry = PeerRegistry(tmp_path / "clients.json")

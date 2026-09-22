@@ -33,6 +33,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 SOL_LOCAL = 0
 LOCAL_PEERTOKEN = 0x006  # sys/un.h
@@ -101,12 +102,44 @@ def designated_requirement(path: Path) -> str:
     return str(text)
 
 
-def _frameworks():
-    """PyObjC is an optional extra. Imported late, so an unpinned daemon runs without it."""
-    import Security
-    from Foundation import NSURL, NSData
+#: Every Security symbol this module touches, resolved together. See `_frameworks`.
+_SECURITY_SYMBOLS = (
+    "SecCodeCheckValidity",
+    "SecCodeCopyDesignatedRequirement",
+    "SecCodeCopyGuestWithAttributes",
+    "SecCodeCopyPath",
+    "SecCodeCopyStaticCode",
+    "SecRequirementCopyString",
+    "SecRequirementCreateWithString",
+    "SecStaticCodeCreateWithPath",
+    "kSecGuestAttributeAudit",
+    "kSecGuestAttributePid",
+)
+_resolved = None
+_resolve_lock = threading.Lock()
 
-    return Security, NSData, NSURL
+
+def _frameworks():
+    """Security's symbols, resolved once, under a lock, before anyone may use them.
+
+    PyObjC resolves a symbol on its first touch through a `funcmap.pop(name)` that two
+    threads can race on -- measured: one fresh process in two loses it when sixteen
+    threads touch `SecCodeCopyGuestWithAttributes` together. The live daemon lost it a
+    minute after Raycast was pinned: Raycast mounts with several requests at once, so
+    the very first checks run on several threads. Handing out a plain namespace of
+    already-resolved symbols takes the lazy module out of every thread but the first.
+
+    PyObjC is an optional extra, imported late, so an unpinned daemon runs without it.
+    """
+    global _resolved
+    with _resolve_lock:
+        if _resolved is None:
+            import Security
+            from Foundation import NSURL, NSData
+
+            symbols = SimpleNamespace(**{name: getattr(Security, name) for name in _SECURITY_SYMBOLS})
+            _resolved = (symbols, NSData, NSURL)
+        return _resolved
 
 
 def _process_start(pid: int) -> tuple[int, int] | None:
@@ -140,7 +173,12 @@ class PeerVerifier:
             if key in self._verdicts:
                 self._verdicts.move_to_end(key)
                 return self._verdicts[key]
-        verdict = self._check(token, words[5], pin)
+        try:
+            verdict = self._check(token, words[5], pin)
+        except Exception as exc:  # noqa: BLE001 - a check that breaks must refuse, not crash the connection
+            # Refused, and deliberately not remembered: an internal failure is transient,
+            # and caching it would lock the client out until its process restarts.
+            return PeerVerdict(False, f"cannot check the peer's signature: {exc!r}")
         with self._lock:
             self._verdicts[key] = verdict
             while len(self._verdicts) > CACHE_SIZE:
