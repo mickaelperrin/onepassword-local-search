@@ -96,7 +96,9 @@ def ensure_cli_token() -> str:
     token_file = paths.runtime_dir() / "cli.token"
     if registry.identify(_read_token(token_file)) == CLI_CLIENT_NAME:
         return _read_token(token_file)
-    token = registry.enroll(CLI_CLIENT_NAME)
+    # Replacing is right here and only here: the token file is gone, so the old token
+    # is unrecoverable anyway, and the CLI is the only holder of it.
+    token = registry.enroll(CLI_CLIENT_NAME, replace=True)
     paths.ensure_dirs()
     token_file.write_text(token)
     token_file.chmod(0o600)

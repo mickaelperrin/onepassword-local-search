@@ -28,7 +28,27 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
+from onepassword_local_search.exceptions.ManagedException import ManagedException
+
 TOKEN_BYTES = 32
+
+
+class AlreadyEnrolled(ManagedException):
+    """A name is taken, and minting it a new token would retire the one its client holds.
+
+    Refused by default because that retirement is silent on the client's side: every
+    request it makes starts failing as an untrusted peer, and a client configured to fall
+    back -- as the Raycast extension is -- goes on working, only slowly, with nothing to
+    say why. That is precisely how a working token died in the middle of a session.
+    """
+
+    def __init__(self, name: str, created_at: str | None) -> None:
+        since = f" since {created_at}" if created_at else ""
+        super().__init__(
+            f"{name} is already enrolled{since}. Enrolling it again retires the token it "
+            f"holds now, and it stops being served until the new one is pasted in. "
+            f"Re-run with --replace if that is what you want."
+        )
 
 
 @dataclass
@@ -70,12 +90,18 @@ class PeerRegistry:
     def _hash(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
-    def enroll(self, name: str, requirement: str | None = None) -> str:
-        """Mint a token for a client. Returned once and never recoverable."""
+    def enroll(self, name: str, requirement: str | None = None, replace: bool = False) -> str:
+        """Mint a token for a client. Returned once and never recoverable.
+
+        A name already enrolled is refused unless `replace` says the old token is meant
+        to stop working. See `AlreadyEnrolled`.
+        """
         import time
 
-        token = secrets.token_urlsafe(TOKEN_BYTES)
         clients = self._load()
+        if name in clients and not replace:
+            raise AlreadyEnrolled(name, clients[name].created_at)
+        token = secrets.token_urlsafe(TOKEN_BYTES)
         clients[name] = Client(
             name=name,
             token_hash=self._hash(token),

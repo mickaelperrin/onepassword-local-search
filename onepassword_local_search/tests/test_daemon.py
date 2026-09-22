@@ -10,11 +10,14 @@ secret ever reaches the audit log.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
 from onepassword_local_search.daemon.audit import AuditLog
-from onepassword_local_search.daemon.peers import PeerRegistry
+from onepassword_local_search.daemon.peers import AlreadyEnrolled, PeerRegistry
 from onepassword_local_search.daemon.protocol import (
     Command,
     ErrorCode,
@@ -243,6 +246,83 @@ class TestQuota:
         session.authorize("cli")
         session.spend_secret("cli")
         assert session.describe("cli")["secrets_remaining"] == 4
+
+
+class TestReEnrolment:
+    """Enrolling a name that already exists used to replace its token without a word.
+
+    That silently invalidates the token the client already holds -- which is exactly
+    how a working Raycast token died mid-session, and why every copy then fell back to
+    `op` with nothing on screen to say so.
+    """
+
+    def test_enrolling_an_existing_name_is_refused(self, tmp_path):
+        registry = PeerRegistry(tmp_path / "clients.json")
+        held = registry.enroll("raycast")
+
+        with pytest.raises(AlreadyEnrolled):
+            registry.enroll("raycast")
+
+        assert registry.identify(held) == "raycast"
+
+    def test_replacing_is_explicit_and_retires_the_old_token(self, tmp_path):
+        registry = PeerRegistry(tmp_path / "clients.json")
+        old = registry.enroll("raycast")
+
+        new = registry.enroll("raycast", replace=True)
+
+        assert registry.identify(new) == "raycast"
+        assert registry.identify(old) is None
+
+    def test_the_cli_renews_its_own_lost_token_without_asking(self, tmp_path, monkeypatch):
+        """The CLI's token is managed by the daemon itself. Its file lost, the old token
+        is unrecoverable anyway, so renewing it is not the silent replacement above."""
+        from onepassword_local_search.daemon import server
+
+        monkeypatch.setenv("OP_LOCAL_STATE_DIR", str(tmp_path / "state"))
+        monkeypatch.setenv("OP_LOCAL_RUNTIME_DIR", str(tmp_path / "run"))
+        first = server.ensure_cli_token()
+        (tmp_path / "run" / "cli.token").unlink()
+
+        second = server.ensure_cli_token()
+
+        assert second != first
+        assert PeerRegistry(tmp_path / "state" / "clients.json").identify(second) == "cli"
+
+
+class TestEnrolCommand:
+    """The same rule, from the command a user actually types."""
+
+    @staticmethod
+    def enrol(tmp_path, *flags):
+        env = {**os.environ, "OP_LOCAL_STATE_DIR": str(tmp_path), "OP_LOCAL_RUNTIME_DIR": str(tmp_path)}
+        return subprocess.run(
+            [sys.executable, "-m", "onepassword_local_search", "client", "enroll", "--name", "raycast", *flags],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+
+    def test_a_second_enrolment_is_refused_and_prints_no_token(self, tmp_path):
+        first = self.enrol(tmp_path)
+        assert first.returncode == 0, first.stderr
+
+        second = self.enrol(tmp_path)
+
+        assert second.returncode != 0
+        output = second.stdout + second.stderr
+        assert "already enrolled" in output
+        assert "--replace" in output
+        assert "Paste this token" not in output
+
+    def test_replace_mints_a_new_token(self, tmp_path):
+        self.enrol(tmp_path)
+
+        replaced = self.enrol(tmp_path, "--replace")
+
+        assert replaced.returncode == 0, replaced.stderr
+        assert "Paste this token" in replaced.stdout
 
 
 class TestPeerRegistry:

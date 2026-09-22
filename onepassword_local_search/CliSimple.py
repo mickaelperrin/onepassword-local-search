@@ -50,6 +50,8 @@ class CliSimple:
         action_client = subparsers.add_parser('client', help='manage the clients allowed to connect')
         action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke'])
         action_client.add_argument('--name', help='client name, e.g. raycast')
+        action_client.add_argument('--replace', action='store_true',
+                                   help='re-enrol an existing client: its current token stops working')
 
         action_update_mapping = subparsers.add_parser('mapping', help='operations on uuid mapping')
         action_update_mapping.add_argument('subcommand', help='update or list', choices=['list', 'update'])
@@ -190,7 +192,7 @@ class CliSimple:
         if self.args.subcommand == 'enroll':
             if not self.args.name:
                 raise ManagedException('--name is required')
-            token = registry.enroll(self.args.name)
+            token = registry.enroll(self.args.name, replace=self.args.replace)
             print(f'Enrolled {self.args.name}. Paste this token into the client; '
                   f'it is shown once and cannot be recovered:\n\n  {token}\n')
         elif self.args.subcommand == 'revoke':
