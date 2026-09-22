@@ -82,6 +82,19 @@ class AccountSpec:
 
 
 @dataclass(frozen=True)
+class ExtraLogin:
+    """A login placed on purpose in an account's personal vault.
+
+    The case it exists for: one account keeping another account's master password,
+    which is what lets unlocking the first unlock the second.
+    """
+
+    account_uuid: str
+    title: str
+    password: str
+
+
+@dataclass(frozen=True)
 class FixtureSpec:
     seed: int = 1
     accounts: tuple[AccountSpec, ...] = (
@@ -106,6 +119,8 @@ class FixtureSpec:
     #: Chained keysets exercise the fixed-point resolution and RSA-wrapped
     #: symmetric keys, which is how real rotated keysets are stored.
     rotated_keysets_per_account: int = 1
+    #: Empty by default, so the shared fixture every other test uses is unchanged.
+    extra_logins: tuple[ExtraLogin, ...] = ()
 
 
 @dataclass
@@ -340,6 +355,14 @@ def _build_account(
             _build_item(
                 con, rng, account, vault_uuid, vault_key, vault_kid, position, manifest
             )
+        if index == 0:  # the personal vault
+            for extra in spec.extra_logins:
+                if extra.account_uuid == account.account_uuid:
+                    # Position 3: active, titled, not a favourite.
+                    _build_item(
+                        con, rng, account, vault_uuid, vault_key, vault_kid, 3, manifest,
+                        title=extra.title, password=extra.password,
+                    )
 
 
 def _build_item(
@@ -351,20 +374,23 @@ def _build_item(
     vault_kid: str,
     position: int,
     manifest: FixtureManifest,
+    title: str | None = None,
+    password: str | None = None,
 ) -> None:
     item_uuid = _new_uuid(rng)
+    chosen_title, chosen_password = title, password
 
     # Position 0 is archived, and position 1 has no title at all -- the shape that
     # broke version 1.x in commit 5e33023.
     state = 1 if position == 0 else 0
     has_title = position != 1
-    title = f"Item {position} in {vault_uuid[:6]}" if has_title else None
+    title = chosen_title or (f"Item {position} in {vault_uuid[:6]}" if has_title else None)
 
     overview = {"url": f"https://example.invalid/{position}", "ainfo": f"user{position}"}
     if has_title:
         overview["title"] = title
 
-    password = f"password-{position}-{rng.randrange(10**6):06d}"
+    password = chosen_password or f"password-{position}-{rng.randrange(10**6):06d}"
     details = {
         "fields": [
             {"designation": "username", "name": "username", "value": f"user{position}"},

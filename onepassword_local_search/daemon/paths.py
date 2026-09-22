@@ -43,6 +43,11 @@ def audit_path() -> Path:
     return state_dir() / "audit.log"
 
 
+def unlock_chains_path() -> Path:
+    """Which account's master password is kept in which item. Holds no secret."""
+    return state_dir() / "unlock-chains.json"
+
+
 def ensure_dirs() -> None:
     for directory in (runtime_dir(), state_dir()):
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)

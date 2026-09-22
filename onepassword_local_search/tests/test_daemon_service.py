@@ -56,6 +56,8 @@ def build_service(fixture_db, tmp_path, *, policy=None, biometrics=None):
         audit=AuditLog(tmp_path / "audit.log"),
         biometrics=biometrics or StubBiometrics(),
         password_prompt=lambda email: passwords[email],
+        # Never the real state directory: that one will hold the user's own chains.
+        unlock_chains_path=tmp_path / "unlock-chains.json",
     )
     return service
 

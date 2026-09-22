@@ -60,6 +60,8 @@ class AccountUnlockResult:
     detail: str | None = None
     vaults_opened: int = 0
     vaults_skipped: list[str] = field(default_factory=list)
+    #: The item this account's master password was read from, when it was chained.
+    chained_from: str | None = None
 
     @property
     def ok(self) -> bool:

@@ -61,7 +61,13 @@ class OnePassword:
         """
         if self.accountService.decryptors:
             return
-        results = self.accountService.unlock_interactively()
+        from onepassword_local_search.daemon import paths
+        from onepassword_local_search.services.AccountService import load_unlock_chains
+
+        # The daemon's chains apply here too: with no daemon answering, `op-local get`
+        # and onepassword-tools unlock locally, and would otherwise ask for every
+        # master password the daemon had learned to read for itself.
+        results = self.accountService.unlock_interactively(chains=load_unlock_chains(paths.unlock_chains_path()))
         if not any(r.ok for r in results):
             details = "; ".join(f"{r.email or r.account_uuid}: {r.detail}" for r in results)
             raise ManagedException(f"no account could be unlocked ({details})")

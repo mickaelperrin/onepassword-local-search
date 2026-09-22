@@ -55,6 +55,12 @@ class CliSimple:
         action_client.add_argument('--preset', choices=['raycast'],
                                    help='pin: the program the client must connect from')
 
+        action_chain = subparsers.add_parser('unlock-chain', help='unlock an account with a master password kept in another')
+        action_chain.add_argument('subcommand', choices=['add', 'list', 'remove'])
+        action_chain.add_argument('--account', help='the account to unlock this way, by e-mail or uuid')
+        action_chain.add_argument('--from-item', help='uuid of the item that keeps its master password')
+        action_chain.add_argument('--field', default='password', help='field of that item (default: password)')
+
         action_update_mapping = subparsers.add_parser('mapping', help='operations on uuid mapping')
         action_update_mapping.add_argument('subcommand', help='update or list', choices=['list', 'update'])
         action_update_mapping.add_argument('--use-lastpass-uuid', help='list using lastpass uuid', nargs='?', default=False, const=True)
@@ -78,8 +84,8 @@ class CliSimple:
             # These talk to the daemon, or manage it. None of them needs a
             # decryption stack of their own, and building one would prompt for a
             # master password the command has no use for.
-            if self.args.command in ('unlock', 'lock', 'status', 'daemon', 'client'):
-                return getattr(self, self.args.command)()
+            if self.args.command in ('unlock', 'lock', 'status', 'daemon', 'client', 'unlock-chain'):
+                return getattr(self, self.args.command.replace('-', '_'))()
             custom_uuid_mapping = None
             if hasattr(self.args, 'use_custom_uuid') and self.args.use_custom_uuid:
                 custom_uuid_mapping = 'UUID'
@@ -130,7 +136,8 @@ class CliSimple:
         for account in result['accounts']:
             mark = 'ok  ' if account['status'] == 'unlocked' else 'FAIL'
             detail = '' if account['status'] == 'unlocked' else f"  ({account['status']}: {account['detail']})"
-            print(f"{mark} {account['email']}{detail}")
+            via = '  (with the password kept in another account)' if account.get('via') == 'chain' else ''
+            print(f"{mark} {account['email']}{detail}{via}")
 
     def lock(self):
         from onepassword_local_search.daemon.client import DaemonUnavailable
@@ -230,6 +237,62 @@ class CliSimple:
             for entry in registry.list_clients():
                 pinned = 'pinned' if entry.requirement else 'unpinned'
                 print(f"{entry.name}\t{entry.created_at or ''}\t{pinned}")
+
+    def unlock_chain(self):
+        import time
+
+        from onepassword_local_search.daemon import paths
+        from onepassword_local_search.services.AccountService import (
+            read_unlock_chain_entries,
+            write_unlock_chain_entries,
+        )
+        from onepassword_local_search.services.StorageService import StorageService
+
+        storage = StorageService()
+        emails = {a['account_uuid']: a.get('user_email') or a['account_uuid'] for a in storage.get_accounts()}
+        path = paths.unlock_chains_path()
+        entries = read_unlock_chain_entries(path)
+
+        if self.args.subcommand == 'list':
+            if not entries:
+                print('no unlock chain')
+            for account_uuid, entry in entries.items():
+                print(f"{emails.get(account_uuid, account_uuid)}  <-  item {entry['item_uuid']} "
+                      f"({entry.get('field', 'password')}) of {emails.get(entry.get('source_account'), '?')}")
+            return
+
+        if not self.args.account:
+            raise ManagedException('--account is required')
+        wanted = self.args.account.lower()
+        target = next((uuid for uuid, email in emails.items() if wanted in (uuid.lower(), email.lower())), None)
+        if target is None:
+            raise ManagedException(f"no account {self.args.account!r} in the local database; "
+                                   f"it has {', '.join(emails.values())}")
+
+        if self.args.subcommand == 'remove':
+            if entries.pop(target, None) is None:
+                raise ManagedException(f'{emails[target]} has no unlock chain')
+            write_unlock_chain_entries(path, entries)
+            print(f'{emails[target]} will be asked for again')
+            return
+
+        if not self.args.from_item:
+            raise ManagedException('--from-item is required')
+        row = storage.get_item(self.args.from_item)
+        if row is None:
+            raise ManagedException(f'no item {self.args.from_item} in the local database')
+        if row['account_uuid'] == target:
+            raise ManagedException(f'{emails[target]} cannot be unlocked with a password kept in its own vault')
+        entries[target] = {
+            'item_uuid': self.args.from_item,
+            'field': self.args.field,
+            'source_account': row['account_uuid'],
+            'added_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+        }
+        write_unlock_chain_entries(path, entries)
+        print(f"{emails[target]} will be unlocked with the master password kept in item {self.args.from_item} "
+              f"of {emails[row['account_uuid']]}, from the next unlock on. Should it stop working, "
+              f"it is asked for instead.")
 
     def version(self):
         return OnePassword.version()

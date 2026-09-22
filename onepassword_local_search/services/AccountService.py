@@ -12,6 +12,9 @@ its parent whose only real difference was a typo.
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterable
 
 from onepassword_local_search.exceptions.ManagedException import ManagedException
@@ -20,6 +23,45 @@ from onepassword_local_search.services.ConfigFileService import ConfigFileServic
 from onepassword_local_search.services.DecryptService import DecryptService
 from onepassword_local_search.services.StorageService import StorageService
 from onepassword_local_search.services.UnlockService import AccountUnlockResult, UnlockService
+
+@dataclass(frozen=True)
+class ChainedUnlock:
+    """An account whose master password is kept in an item of another account.
+
+    The case it exists for: a business account's master password stored in the
+    personal vault, so that typing the personal one unlocks both. Anyone holding the
+    personal master password already holds the business one, so reading it from there
+    opens nothing that was not already open.
+    """
+
+    item_uuid: str
+    field: str = "password"
+
+
+def read_unlock_chain_entries(path: Path) -> dict[str, dict]:
+    """The file as stored: uuids and field names, never a secret."""
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def write_unlock_chain_entries(path: Path, entries: dict[str, dict]) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=2, sort_keys=True))
+    path.chmod(0o600)
+
+
+def load_unlock_chains(path: Path) -> dict[str, ChainedUnlock]:
+    """Target account uuid -> where its master password is kept. Missing file, none."""
+    raw = read_unlock_chain_entries(path)
+    return {
+        account_uuid: ChainedUnlock(entry["item_uuid"], entry.get("field", "password"))
+        for account_uuid, entry in raw.items()
+        if isinstance(entry, dict) and entry.get("item_uuid")
+    }
+
 
 #: Asked for a master password, given an account's e-mail address.
 PasswordProvider = Callable[[str], str]
@@ -55,13 +97,24 @@ class AccountService:
         for vault in self.storage.get_vaults(result.account_uuid):
             self._vault_owner[vault["vault_uuid"]] = result.account_uuid
 
-    def unlock_interactively(self, account_uuids: Iterable[str] | None = None) -> list[AccountUnlockResult]:
+    def unlock_interactively(
+        self,
+        account_uuids: Iterable[str] | None = None,
+        chains: dict[str, ChainedUnlock] | None = None,
+    ) -> list[AccountUnlockResult]:
         """Ask for a password per account, since they need not share one.
 
         Accounts are asked for individually rather than once globally: on the
         machine this was built for, the two accounts have different master
         passwords, so one prompt would silently fail half the work.
+
+        An account in `chains` is not asked for when its master password can be read
+        from an account already open. It comes last for that reason, whatever order it
+        was listed in. Should the stored password not open it -- changed in 1Password,
+        item not updated -- it is asked for like any other, never left locked in
+        silence.
         """
+        chains = chains or {}
         if self.password_provider is None:
             raise ManagedException("no password provider configured")
 
@@ -71,16 +124,47 @@ class AccountService:
             else [a["account_uuid"] for a in self.unlockService.candidate_accounts()]
         )
 
+        # Stable: chained accounts move to the end, everything else keeps its order.
+        targets = sorted(targets, key=lambda uuid: uuid in chains)
+
         results = []
         for account_uuid in targets:
-            account = self.storage.get_account(account_uuid) or {}
-            password = self.password_provider(account.get("user_email", account_uuid))
-            result = self.unlockService.unlock_account(account_uuid, password)
-            del password
+            result = self._unlock_through(account_uuid, chains[account_uuid]) if account_uuid in chains else None
+            if result is None:
+                account = self.storage.get_account(account_uuid) or {}
+                password = self.password_provider(account.get("user_email", account_uuid))
+                result = self.unlockService.unlock_account(account_uuid, password)
+                del password
             if result.ok:
                 self.adopt(result)
             results.append(result)
         return results
+
+    def _unlock_through(self, account_uuid: str, chain: ChainedUnlock) -> AccountUnlockResult | None:
+        """Unlock with the master password kept in `chain`, or None to ask for it."""
+        password = self._read_kept_password(chain)
+        if password is None:
+            return None
+        result = self.unlockService.unlock_account(account_uuid, password)
+        del password
+        if not result.ok:
+            return None
+        result.chained_from = chain.item_uuid
+        return result
+
+    def _read_kept_password(self, chain: ChainedUnlock) -> str | None:
+        """The stored master password, if an account already open can decrypt it."""
+        row = self.storage.get_item(chain.item_uuid)
+        if row is None:
+            return None
+        item = Item(row)
+        if not self.can_decrypt(item):
+            return None
+        try:
+            decrypted = self.get_decryptor(item.vaultId).decrypt_item(item, part="full")
+            return decrypted.get(chain.field, strict=True, output=False) or None
+        except ManagedException:
+            return None
 
     # -- routing -------------------------------------------------------------
 

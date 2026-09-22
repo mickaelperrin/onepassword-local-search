@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from onepassword_local_search.daemon import paths
@@ -108,7 +109,7 @@ def sanitize_text(value):
     return "".join(ch for ch in value if not _is_droppable(ch))
 
 
-from onepassword_local_search.services.AccountService import AccountService
+from onepassword_local_search.services.AccountService import AccountService, load_unlock_chains
 from onepassword_local_search.services.ConfigFileService import ConfigFileService
 from onepassword_local_search.services.StorageService import (
     StorageService,
@@ -134,6 +135,7 @@ class DaemonService:
         audit: AuditLog | None = None,
         biometrics: Biometrics | None = None,
         password_prompt: Callable[[str], str] | None = None,
+        unlock_chains_path: Path | None = None,
     ) -> None:
         self.storage = storage or StorageService()
         self.config = config or ConfigFileService()
@@ -142,6 +144,8 @@ class DaemonService:
         self.audit = audit or AuditLog(paths.audit_path())
         self.biometrics = biometrics or Biometrics()
         self.password_prompt = password_prompt or ask_password
+        # Read at every unlock, so a chain added with the CLI needs no restart.
+        self.unlock_chains_path = unlock_chains_path or paths.unlock_chains_path()
         self._overviews: dict[str, Item] = {}
         self._overview_fingerprint: tuple | None = None
         # One authorisation gate per client: its concurrent requests share one prompt.
@@ -288,10 +292,23 @@ class DaemonService:
 
         accounts = AccountService(self.storage, self.config, password_provider=self._ask)
         wanted = params.get("accounts")
+        chains = load_unlock_chains(self.unlock_chains_path)
         try:
-            results = accounts.unlock_interactively(wanted)
+            results = accounts.unlock_interactively(wanted, chains=chains)
         except PromptCancelled as exc:
             raise DaemonError(ErrorCode.LOCKED, str(exc)) from exc
+
+        for result in results:
+            if result.chained_from:
+                # A master password read out of an item is a secret read like any
+                # other: it leaves a line, and never the value.
+                self.audit.record(
+                    client=client_name,
+                    action="unlock-chain",
+                    item_uuid=result.chained_from,
+                    field=chains[result.account_uuid].field,
+                    account_uuid=result.account_uuid,
+                )
 
         if any(r.ok for r in results):
             self.session.adopt(accounts)
@@ -304,6 +321,7 @@ class DaemonService:
                     "account_uuid": r.account_uuid,
                     "email": r.email,
                     "status": r.status,
+                    "via": "chain" if r.chained_from else "password",
                     "detail": r.detail,
                     "vaults_opened": r.vaults_opened,
                     "vaults_skipped": len(r.vaults_skipped),
