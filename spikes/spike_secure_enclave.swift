@@ -15,7 +15,8 @@
 //   create            OK -- a 569-byte blob; no -34018, no kill at launch
 //   seal              OK -- no prompt, as expected from the public half
 //   open, new process OK -- a Touch ID prompt, then the secret, byte for byte
-//   open, cancelled   not yet measured
+//   open, cancelled   refused -- LocalAuthentication -2 (user cancel), nothing opened,
+//                     no password asked; measured through the daemon itself
 //
 // The keychain route died on exactly the entitlement this one does not need. Promoted
 // to `onepassword_local_search/macos/enclave_helper.swift`.

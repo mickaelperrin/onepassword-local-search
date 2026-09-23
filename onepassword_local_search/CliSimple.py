@@ -197,7 +197,8 @@ class CliSimple:
             print('Unlock it with: op-local unlock')
         elif self.args.subcommand == 'restart':
             launchd.restart()
-            print('restarted (keys discarded; run `op-local unlock`)')
+            print('restarted: the keys are gone from memory. While a Touch ID seal holds, the next '
+                  'request reopens them on a finger; otherwise run `op-local unlock`')
         else:
             launchd.uninstall()
             print('uninstalled')
