@@ -13,9 +13,15 @@ protection than the one it came from.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
+
+from onepassword_local_search.lib.private_files import (
+    append_private,
+    ensure_private_dir,
+    read_private,
+    write_private,
+)
 
 #: Rotated rather than grown without bound; a few thousand lines is plenty of
 #: history for the question this answers.
@@ -38,32 +44,28 @@ class AuditLog:
             "outcome": outcome,
         }
         try:
-            self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
-            os.chmod(self.path, 0o600)
+            ensure_private_dir(self.path.parent)
+            append_private(self.path, json.dumps(entry, separators=(",", ":")) + "\n")
             self._rotate_if_needed()
         except OSError:
             # Losing an audit line must never fail the read that produced it:
-            # the alternative is an outage every time the disk is full.
+            # the alternative is an outage every time the disk is full. A link planted
+            # where the log belongs (UnsafePath) is refused the same way: no line is
+            # written through it, and the read goes on.
             pass
 
     def _rotate_if_needed(self) -> None:
         try:
-            with open(self.path, "r", encoding="utf-8") as handle:
-                lines = handle.readlines()
+            lines = read_private(self.path).splitlines(keepends=True)
         except OSError:
             return
         if len(lines) <= MAX_LINES:
             return
-        with open(self.path, "w", encoding="utf-8") as handle:
-            handle.writelines(lines[-MAX_LINES:])
-        os.chmod(self.path, 0o600)
+        write_private(self.path, "".join(lines[-MAX_LINES:]))
 
     def tail(self, count: int = 50) -> list[dict]:
         try:
-            with open(self.path, "r", encoding="utf-8") as handle:
-                lines = handle.readlines()
+            lines = read_private(self.path).splitlines(keepends=True)
         except OSError:
             return []
         entries = []

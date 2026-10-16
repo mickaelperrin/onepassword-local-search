@@ -33,6 +33,8 @@ import threading
 import time
 from pathlib import Path
 
+from onepassword_local_search.lib.private_files import UnsafePath, read_private, refuse_link, write_private
+
 log = logging.getLogger("op-local.enclave")
 
 HELPER_SOURCE = Path(__file__).with_name("enclave_helper.swift")
@@ -117,29 +119,35 @@ class Enclave:
 
     def sealed_at(self) -> float | None:
         try:
-            return float(json.loads(self.sealed_path.read_text())["sealed_at"])
+            return float(json.loads(read_private(self.sealed_path))["sealed_at"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
     def seal(self, muks: dict[str, bytes], sealed_at: float) -> None:
         """Replace the seal with these keys. Needs no finger: only the public half is used."""
+        try:
+            # The helper writes the key blob by name and would write through a link.
+            refuse_link(self.key_path)
+        except UnsafePath as error:
+            log.warning("nothing sealed: %s", error)
+            return
         if not self.key_path.exists() and self._run("create") is None:
             return
         payload = json.dumps({account: base64.b64encode(muk).decode() for account, muk in muks.items()})
         sealed = self._run("seal", payload.encode())
         if sealed is None:
             return
-        self.key_path.chmod(0o600)
-        writing = self.sealed_path.with_suffix(".writing")
-        writing.write_text(json.dumps({"sealed_at": sealed_at, "blob": base64.b64encode(sealed).decode()}))
-        writing.chmod(0o600)
-        os.replace(writing, self.sealed_path)
+        os.chmod(self.key_path, 0o600, follow_symlinks=False)
+        write_private(
+            self.sealed_path,
+            json.dumps({"sealed_at": sealed_at, "blob": base64.b64encode(sealed).decode()}),
+        )
 
     def open(self, abandoned: threading.Event | None = None) -> dict[str, bytes] | None:
         """One Touch ID. None if refused, abandoned, invalidated, or nothing is sealed."""
         helper = self._ensure_helper()
         try:
-            blob = base64.b64decode(json.loads(self.sealed_path.read_text())["blob"])
+            blob = base64.b64decode(json.loads(read_private(self.sealed_path))["blob"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
         if helper is None:

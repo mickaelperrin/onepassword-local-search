@@ -36,6 +36,7 @@ from onepassword_local_search.daemon.protocol import (
     encode_ok,
 )
 from onepassword_local_search.daemon.service import DaemonError, DaemonService
+from onepassword_local_search.lib.private_files import open_private, read_private, write_private
 
 log = logging.getLogger("op-local.daemon")
 
@@ -60,7 +61,7 @@ def _harden_process() -> None:
 
 def _acquire_single_instance_lock() -> "int | None":
     paths.ensure_dirs()
-    handle = os.open(paths.lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+    handle = open_private(paths.lock_path(), os.O_CREAT | os.O_RDWR)
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -101,14 +102,13 @@ def ensure_cli_token() -> str:
     # is unrecoverable anyway, and the CLI is the only holder of it.
     token = registry.enroll(CLI_CLIENT_NAME, replace=True)
     paths.ensure_dirs()
-    token_file.write_text(token)
-    token_file.chmod(0o600)
+    write_private(token_file, token)
     return token
 
 
 def _read_token(path: Path) -> str:
     try:
-        return path.read_text().strip()
+        return read_private(path).strip()
     except OSError:
         return ""
 
@@ -253,7 +253,8 @@ class Server:
             )
         finally:
             os.umask(previous_umask)
-        self.socket_path.chmod(0o600)
+        # The socket itself, never a link someone put at its name.
+        os.chmod(self.socket_path, 0o600, follow_symlinks=False)
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):

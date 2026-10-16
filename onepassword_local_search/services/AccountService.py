@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from onepassword_local_search.exceptions.ManagedException import ManagedException
+from onepassword_local_search.lib.private_files import ensure_private_dir, write_private
 from onepassword_local_search.models.Item import Item
 from onepassword_local_search.services.ConfigFileService import ConfigFileService
 from onepassword_local_search.services.DecryptService import DecryptService
@@ -48,9 +49,8 @@ def read_unlock_chain_entries(path: Path) -> dict[str, dict]:
 
 
 def write_unlock_chain_entries(path: Path, entries: dict[str, dict]) -> None:
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    path.write_text(json.dumps(entries, indent=2, sort_keys=True))
-    path.chmod(0o600)
+    ensure_private_dir(path.parent)
+    write_private(path, json.dumps(entries, indent=2, sort_keys=True))
 
 
 def load_unlock_chains(path: Path) -> dict[str, ChainedUnlock]:

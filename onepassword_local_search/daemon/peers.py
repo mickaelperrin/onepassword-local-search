@@ -23,12 +23,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
 from onepassword_local_search.exceptions.ManagedException import ManagedException
+from onepassword_local_search.lib.private_files import ensure_private_dir, write_private
 
 TOKEN_BYTES = 32
 
@@ -75,7 +75,7 @@ class PeerRegistry:
         }
 
     def _save(self, clients: dict[str, Client]) -> None:
-        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        ensure_private_dir(self.path.parent)
         payload = {
             name: {
                 "token_hash": client.token_hash,
@@ -85,8 +85,7 @@ class PeerRegistry:
             }
             for name, client in clients.items()
         }
-        self.path.write_text(json.dumps(payload, indent=2, sort_keys=True))
-        os.chmod(self.path, 0o600)
+        write_private(self.path, json.dumps(payload, indent=2, sort_keys=True))
 
     @staticmethod
     def _hash(token: str) -> str:

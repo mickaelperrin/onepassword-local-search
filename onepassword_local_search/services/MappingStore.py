@@ -16,10 +16,13 @@ removing it itself.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from os import environ
 from pathlib import Path
 from typing import Iterable
+
+from onepassword_local_search.lib.private_files import ensure_private_dir, open_private
 
 DEFAULT_STATE_DIR = Path.home() / "Library/Application Support/op-local"
 
@@ -45,12 +48,14 @@ class MappingStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._connection is None:
-            self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            ensure_private_dir(self.path.parent)
+            # The mapping names items; that is metadata worth keeping to ourselves. The
+            # file is created (or checked, and set to 0600) here, through a descriptor
+            # that refuses a link, because SQLite will open it by name and follow one.
+            os.close(open_private(self.path, os.O_RDWR | os.O_CREAT))
             self._connection = sqlite3.connect(str(self.path))
             self._connection.row_factory = sqlite3.Row
             self._connection.executescript(SCHEMA)
-            # The mapping names items; that is metadata worth keeping to ourselves.
-            self.path.chmod(0o600)
         return self._connection
 
     def close(self) -> None:

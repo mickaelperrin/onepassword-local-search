@@ -14,6 +14,8 @@ from __future__ import annotations
 from os import environ
 from pathlib import Path
 
+from onepassword_local_search.lib.private_files import ensure_private_dir
+
 RUNTIME_DIR = Path.home() / ".op-local"
 STATE_DIR = Path.home() / "Library/Application Support/op-local"
 
@@ -50,5 +52,4 @@ def unlock_chains_path() -> Path:
 
 def ensure_dirs() -> None:
     for directory in (runtime_dir(), state_dir()):
-        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        directory.chmod(0o700)
+        ensure_private_dir(directory)
