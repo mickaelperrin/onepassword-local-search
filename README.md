@@ -160,6 +160,40 @@ op-local lock
 Accounts are unlocked individually and are not assumed to share a master
 password.
 
+### Running at login
+
+`op-local daemon install` writes a LaunchAgent (`fr.dkod.op-local`), loads it and
+waits for the socket. The agent does not start Python directly: it starts a small
+signed launcher, `~/Applications/OpLocalDaemon.app`, which runs the daemon.
+
+Why: on macOS 27.0.1 launchd refused to start the agent when it pointed at an ad-hoc
+signed interpreter (`authorization denied` in `~/Library/Logs/op-local/daemon.log`, no
+Python line ever reached). The launch constraint macOS generates for such an executable
+carried an empty list of allowed code hashes. An executable signed with a real
+certificate gets a constraint keyed on its identifier and team instead, which survives
+rebuilds. The launcher is built from `op_local_runner.c` with `clang` on `daemon
+install`, and only rebuilt when its source, the interpreter, the signing identity or its
+signature changed.
+
+- **Signing identity**: the first codesigning certificate in your keychain among
+  *Developer ID Application*, *Apple Development* and *Apple Distribution*. Override with
+  `OP_LOCAL_SIGN_IDENTITY` (a name, a unique fragment of one, or a SHA-1; `-` forces ad
+  hoc). With no certificate it falls back to ad hoc and says so: that is the case macOS 27
+  refuses, so expect the agent not to start.
+- **Needs** the Command Line Tools (`xcode-select --install`) for `clang`.
+- **What it runs**: only `<this venv's python> -m onepassword_local_search daemon run`,
+  fixed when it is compiled, with no arguments accepted. A launcher signed with a real
+  identity that ran whatever it was handed would lend that identity to any process of
+  yours. Recreate the venv elsewhere and the next `daemon install` rebuilds it.
+- **Stopping**: SIGTERM, SIGINT and SIGHUP reach the daemon (SIGHUP as SIGTERM), so a
+  `launchctl bootout` still ends with `stopped, keys discarded` in the log.
+- **First install**: macOS lists the agent under *System Settings > General > Login Items
+  & Extensions > Allow in the Background* as **op-local**, and may show a notification
+  the first time. Leave it enabled. `daemon uninstall` removes the application; remove the
+  entry there by hand if it lingers.
+- **`--no-runner`** starts the interpreter directly, as before. For diagnosis only: that
+  is the configuration macOS 27 refuses.
+
 ### Clients
 
 Anything connecting to the socket must be enrolled. The CLI enrols itself on
