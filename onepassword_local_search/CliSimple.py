@@ -46,6 +46,8 @@ class CliSimple:
                                    help='seconds of inactivity before biometry is required again (default 600)')
         action_daemon.add_argument('--hard-ttl', type=float, default=None,
                                    help='seconds before the keys are discarded and the master password is required again (default 43200)')
+        action_daemon.add_argument('--no-runner', action='store_true',
+                                   help='install: start the interpreter directly instead of through the signed launcher (diagnosis only)')
 
         action_client = subparsers.add_parser('client', help='manage the clients allowed to connect')
         action_client.add_argument('subcommand', choices=['enroll', 'list', 'revoke', 'pin', 'unpin'])
@@ -186,7 +188,12 @@ class CliSimple:
 
         if self.args.subcommand == 'install':
             try:
-                path = launchd.install(idle_ttl=self.args.idle_ttl, hard_ttl=self.args.hard_ttl)
+                path = launchd.install(
+                    idle_ttl=self.args.idle_ttl,
+                    hard_ttl=self.args.hard_ttl,
+                    use_runner=not self.args.no_runner,
+                    notify=print,
+                )
             except launchd.InstallError as error:
                 # Surfaced rather than swallowed: the previous version returned as
                 # soon as launchctl exited, so a failure to start looked like a
@@ -200,7 +207,7 @@ class CliSimple:
             print('restarted: the keys are gone from memory. While a Touch ID seal holds, the next '
                   'request reopens them on a finger; otherwise run `op-local unlock`')
         else:
-            launchd.uninstall()
+            launchd.uninstall(notify=print)
             print('uninstalled')
 
     def client(self):

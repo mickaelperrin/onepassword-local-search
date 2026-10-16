@@ -13,9 +13,11 @@ import plistlib
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from onepassword_local_search.daemon import paths
+from onepassword_local_search.macos import runner as launcher
 
 #: `launchctl bootout` returns before the job is actually gone, so bootstrapping
 #: immediately after fails with "Input/output error". Both waits poll rather than
@@ -37,7 +39,14 @@ def build_plist(
     executable: str | None = None,
     idle_ttl: float | None = None,
     hard_ttl: float | None = None,
+    runner: str | Path | None = None,
 ) -> dict:
+    """The agent definition.
+
+    With `runner`, launchd starts the signed launcher alone: the command it runs is
+    fixed inside the binary (see `runner.py` for why), so no arguments are listed.
+    Without it, the interpreter is started directly.
+    """
     environment = {
         "OP_LOCAL_RUNTIME_DIR": str(paths.runtime_dir()),
         "OP_LOCAL_STATE_DIR": str(paths.state_dir()),
@@ -47,9 +56,14 @@ def build_plist(
     if hard_ttl is not None:
         environment["OP_LOCAL_HARD_TTL"] = str(int(hard_ttl))
 
-    return {
+    if runner is not None:
+        program = [str(runner)]
+    else:
+        program = [executable or sys.executable, "-m", "onepassword_local_search", "daemon", "run"]
+
+    plist = {
         "Label": LABEL,
-        "ProgramArguments": [executable or sys.executable, "-m", "onepassword_local_search", "daemon", "run"],
+        "ProgramArguments": program,
         "RunAtLoad": True,
         "KeepAlive": True,
         # Background: no Dock icon, low scheduling priority. It is a key holder,
@@ -61,6 +75,11 @@ def build_plist(
         "StandardOutPath": str(LOG_DIR / "daemon.log"),
         "EnvironmentVariables": environment,
     }
+    if runner is not None:
+        # How Background Task Management ties the agent to its application, so it is
+        # listed under the application's name rather than under the interpreter's.
+        plist["AssociatedBundleIdentifiers"] = [launcher.BUNDLE_ID]
+    return plist
 
 
 class InstallError(Exception):
@@ -71,6 +90,8 @@ def install(
     executable: str | None = None,
     idle_ttl: float | None = None,
     hard_ttl: float | None = None,
+    use_runner: bool = True,
+    notify: Callable[[str], None] | None = None,
 ) -> Path:
     """Write the agent, load it, and wait until it is actually serving.
 
@@ -78,12 +99,34 @@ def install(
     not exist yet, so anything chained after `daemon install` -- an `unlock`, most
     obviously -- races the daemon's startup and fails with ENOENT. This waits for the
     socket, so a successful return means the daemon is reachable.
+
+    The signed launcher is built before the old agent is touched, so a build failure
+    leaves the running daemon alone. `notify` receives the lines worth showing the user.
     """
+    notify = notify or (lambda _message: None)
     AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+    built = None
+    if use_runner:
+        try:
+            built = launcher.build_runner(executable or sys.executable)
+        except launcher.RunnerError as error:
+            raise InstallError(f"cannot build the signed launcher: {error}") from error
+        state = "rebuilt" if built.rebuilt else "unchanged"
+        notify(f"launcher: {built.app} ({state}, signed with {built.identity.name})")
+        if built.identity.ad_hoc:
+            notify(
+                "WARNING: signed ad hoc, which is what macOS 27 refuses to start. "
+                f"Set {launcher.ENV_IDENTITY} to a codesigning identity and install again."
+            )
+
     target = plist_path()
     with open(target, "wb") as handle:
-        plistlib.dump(build_plist(executable, idle_ttl, hard_ttl), handle)
+        plistlib.dump(
+            build_plist(executable, idle_ttl, hard_ttl, runner=built.binary if built else None),
+            handle,
+        )
     target.chmod(0o644)
 
     _bootout()
@@ -109,10 +152,15 @@ def install(
     return target
 
 
-def uninstall() -> None:
+def uninstall(notify: Callable[[str], None] | None = None) -> None:
     _bootout()
     _wait_until_gone()
     plist_path().unlink(missing_ok=True)
+    if launcher.remove_runner():
+        (notify or (lambda _message: None))(
+            f"removed {launcher.app_path()}. If op-local is still listed under System Settings > "
+            "General > Login Items & Extensions > Allow in the Background, remove it there."
+        )
 
 
 def restart() -> None:
