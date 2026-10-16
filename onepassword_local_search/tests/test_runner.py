@@ -348,7 +348,7 @@ def test_ad_hoc_signing_is_announced_and_has_no_timestamp(tmp_path, clang_presen
     assert sign[sign.index("-s") + 1] == "-"
     assert "--timestamp" not in sign
     assert built.identity.ad_hoc
-    assert "launchd will probably refuse" in caplog.text
+    assert "Full Disk Access grant will not survive" in caplog.text
 
 
 def test_a_missing_clang_is_reported_with_the_remedy(tmp_path, monkeypatch):

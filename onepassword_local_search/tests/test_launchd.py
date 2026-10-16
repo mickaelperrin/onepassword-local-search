@@ -144,6 +144,14 @@ def test_an_ad_hoc_launcher_is_flagged_to_the_user(session):
     assert any("ad hoc" in m and runner.ENV_IDENTITY in m for m in messages)
 
 
+def test_a_rebuilt_launcher_reminds_the_full_disk_access_grant(session):
+    messages: list[str] = []
+
+    launchd.install(notify=messages.append)
+
+    assert any("Full Disk Access" in m and str(runner.app_path()) in m for m in messages)
+
+
 def test_uninstall_removes_the_bundle_and_says_where_the_entry_may_linger(session):
     app = runner.app_path()
     (app / "Contents").mkdir(parents=True)

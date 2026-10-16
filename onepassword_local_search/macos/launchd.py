@@ -115,9 +115,16 @@ def install(
             raise InstallError(f"cannot build the signed launcher: {error}") from error
         state = "rebuilt" if built.rebuilt else "unchanged"
         notify(f"launcher: {built.app} ({state}, signed with {built.identity.name})")
+        if built.rebuilt:
+            # The daemon reads another application's Group Container; launchd-started,
+            # it needs this grant, and nothing can request it on the user's behalf.
+            notify(
+                f"Full Disk Access: {built.app} must be listed and enabled under System Settings > "
+                "Privacy & Security > Full Disk Access (add it with + on first install)."
+            )
         if built.identity.ad_hoc:
             notify(
-                "WARNING: signed ad hoc, which is what macOS 27 refuses to start. "
+                "WARNING: signed ad hoc, so the Full Disk Access grant will not survive a rebuild. "
                 f"Set {launcher.ENV_IDENTITY} to a codesigning identity and install again."
             )
 
@@ -158,8 +165,9 @@ def uninstall(notify: Callable[[str], None] | None = None) -> None:
     plist_path().unlink(missing_ok=True)
     if launcher.remove_runner():
         (notify or (lambda _message: None))(
-            f"removed {launcher.app_path()}. If op-local is still listed under System Settings > "
-            "General > Login Items & Extensions > Allow in the Background, remove it there."
+            f"removed {launcher.app_path()}. If OpLocalDaemon is still listed under System Settings > "
+            "Privacy & Security > Full Disk Access, or under General > Login Items & Extensions > "
+            "Allow in the Background, remove it there."
         )
 
 

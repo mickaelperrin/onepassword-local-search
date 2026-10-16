@@ -1,23 +1,26 @@
 /*
  * op_local_runner -- the signed launcher the op-local LaunchAgent starts.
  *
- * Why it exists. On macOS 27.0.1 launchd refused to start the daemon: the
- * Background Task Management launch constraint generated for the agent carried an
- * empty cdhash list (`"cdhash" => { "$in" => [ ] }`), so every launch ended in
- * `authorization denied` before a single line of Python ran. The executable it
- * pointed at was the venv's ad-hoc signed python3.12. An executable signed with a
- * real identity gets a constraint keyed on its identifier and team instead, which
- * survives rebuilds. This binary carries that identity; the interpreter it starts
- * does not need one.
+ * Why it exists. Since macOS 27.0.1, a daemon started by launchd may not read the
+ * 1Password database: it lives in another application's Group Container, which
+ * TCC protects. Started directly as the venv's python3.12, the daemon was refused
+ * (`open(...1password.sqlite) - Operation not permitted`, logged by SQLite as
+ * `authorization denied`) and had no stable identity to grant access to: an
+ * ad-hoc signed interpreter changes fingerprint with every rebuild. This binary,
+ * signed with a real identity, is what Full Disk Access is granted to, and the
+ * grant survives rebuilds.
  *
- * It forks rather than exec's, so the signed parent stays alive and the Python
- * child runs as its responsible process (same reasoning as borg-mac-runner.c).
+ * It forks rather than exec's, so the signed parent stays alive and remains the
+ * responsible process TCC checks for the Python child (same reasoning as
+ * borg-mac-runner.c). Everything the child runs therefore uses that grant.
  *
- * The command is fixed at compile time. A launcher signed with a real identity
- * that ran whatever it was handed would let any process of the user borrow that
- * identity, and the prompts and permissions macOS ties to it. So it takes no
- * arguments: OP_LOCAL_PYTHON is baked in by `-DOP_LOCAL_PYTHON="..."` and the rest
- * of the command line is written below.
+ * The command is fixed at compile time. A launcher holding Full Disk Access that
+ * ran whatever it was handed would lend that access to any process of the user.
+ * So it takes no arguments: OP_LOCAL_PYTHON is baked in by `-DOP_LOCAL_PYTHON="..."`
+ * and the rest of the command line is written below; the environment it passes on
+ * is filtered too (see passed_env). What it does not prevent: the interpreter and
+ * the code it imports stay writable by the user (an editable venv), so editing them
+ * still runs with the grant.
  *
  * Signals. launchd stops the agent with SIGTERM. The daemon only handles SIGTERM
  * and SIGINT cleanly (it wipes its keys), so SIGHUP is relayed as SIGTERM.

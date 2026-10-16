@@ -166,33 +166,49 @@ password.
 waits for the socket. The agent does not start Python directly: it starts a small
 signed launcher, `~/Applications/OpLocalDaemon.app`, which runs the daemon.
 
-Why: on macOS 27.0.1 launchd refused to start the agent when it pointed at an ad-hoc
-signed interpreter (`authorization denied` in `~/Library/Logs/op-local/daemon.log`, no
-Python line ever reached). The launch constraint macOS generates for such an executable
-carried an empty list of allowed code hashes. An executable signed with a real
-certificate gets a constraint keyed on its identifier and team instead, which survives
-rebuilds. The launcher is built from `op_local_runner.c` with `clang` on `daemon
-install`, and only rebuilt when its source, the interpreter, the signing identity or its
-signature changed.
+Why: since macOS 27.0.1 a daemon started by launchd may not read the 1Password
+database. It lives in another application's Group Container, which TCC protects, so the
+daemon failed on every start with `authorization denied` in
+`~/Library/Logs/op-local/daemon.log` (SQLite's wording for `Operation not permitted`),
+while the same command run from a terminal worked: there, the terminal is the process TCC
+holds responsible. The daemon needs **Full Disk Access**, granted to a stable identity.
+The venv's interpreter is signed ad hoc and changes fingerprint with every rebuild, so the
+agent starts a launcher signed with a real certificate instead. The launcher forks the
+daemon and stays its parent, which makes it the responsible process TCC checks. It is
+built from `op_local_runner.c` with `/usr/bin/clang` on `daemon install`, and only rebuilt
+when its source, the interpreter, the signing identity or its signature changed.
+
+**First install — grant Full Disk Access.** After `op-local daemon install`, open *System
+Settings > Privacy & Security > Full Disk Access*, click **+**, add
+`~/Applications/OpLocalDaemon.app` and enable it. launchd retries every 10 seconds, so the
+daemon starts on its own once the grant is in place
+(`launchctl kickstart -k gui/$(id -u)/fr.dkod.op-local` to skip the wait). A launcher
+signed with a real certificate keeps the grant across rebuilds.
 
 - **Signing identity**: the first codesigning certificate in your keychain among
   *Developer ID Application*, *Apple Development* and *Apple Distribution*. Override with
   `OP_LOCAL_SIGN_IDENTITY` (a name, a unique fragment of one, or a SHA-1; `-` forces ad
-  hoc). With no certificate it falls back to ad hoc and says so: that is the case macOS 27
-  refuses, so expect the agent not to start.
+  hoc). With no certificate it falls back to ad hoc and says so: the Full Disk Access
+  grant then has to be renewed after every rebuild.
 - **Needs** the Command Line Tools (`xcode-select --install`) for `clang`.
-- **What it runs**: only `<this venv's python> -m onepassword_local_search daemon run`,
-  fixed when it is compiled, with no arguments accepted. A launcher signed with a real
-  identity that ran whatever it was handed would lend that identity to any process of
-  yours. Recreate the venv elsewhere and the next `daemon install` rebuilds it.
+- **What it runs**: only `<this venv's python> -I -m onepassword_local_search daemon run`,
+  fixed when it is compiled, with no arguments accepted. The environment is filtered too:
+  only `HOME`, `TMPDIR`, `USER`, `LOGNAME`, the locale variables and the `OP_LOCAL_*`
+  settings reach the daemon, `PATH` is fixed to the system directories, and Python runs
+  isolated (`-I`, no `PYTHON*` variable honoured). A launcher holding Full Disk Access
+  that ran whatever it was handed would lend that access to any process of yours. Recreate
+  the venv elsewhere and the next `daemon install` rebuilds it.
+- **What it does not protect**: the interpreter and the code it imports stay writable by
+  you (an editable install), so editing them runs the edit with Full Disk Access at the
+  next start. Grant it knowingly.
 - **Stopping**: SIGTERM, SIGINT and SIGHUP reach the daemon (SIGHUP as SIGTERM), so a
   `launchctl bootout` still ends with `stopped, keys discarded` in the log.
-- **First install**: macOS lists the agent under *System Settings > General > Login Items
-  & Extensions > Allow in the Background* as **op-local**, and may show a notification
-  the first time. Leave it enabled. `daemon uninstall` removes the application; remove the
-  entry there by hand if it lingers.
-- **`--no-runner`** starts the interpreter directly, as before. For diagnosis only: that
-  is the configuration macOS 27 refuses.
+- **Background item**: macOS lists the agent under *System Settings > General > Login
+  Items & Extensions > Allow in the Background* as **OpLocalDaemon**, and may show a
+  notification the first time. Leave it enabled. `daemon uninstall` removes the
+  application; remove its Full Disk Access and background entries by hand if they linger.
+- **`--no-runner`** starts the interpreter directly, as before. For diagnosis only: the
+  daemon then cannot read the database under launchd.
 
 ### Clients
 

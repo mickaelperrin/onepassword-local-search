@@ -1,27 +1,31 @@
 """The signed launcher the login agent starts, built and signed on `daemon install`.
 
-Why a launcher at all. After the macOS 27.0.1 update launchd refused to start the daemon
-(`authorization denied`, no Python line ever ran): Background Task Management had
-generated a launch constraint with an empty cdhash list for the agent, whose executable
-was the venv's ad-hoc signed python3.12. An executable signed with a real identity gets a
-constraint keyed on its identifier and team, which survives rebuilds. So the agent starts
-`OpLocalDaemon.app`, a few lines of C (`op_local_runner.c`) that forks the interpreter
-and stays alive as its parent; the interpreter itself needs no identity.
+Why a launcher at all. Since macOS 27.0.1 a daemon started by launchd may not read the
+1Password database, which sits in another application's Group Container protected by TCC:
+SQLite failed with `authorization denied` (`Operation not permitted` on the open). The
+remedy is to grant the daemon Full Disk Access, and that needs a stable identity to grant
+it to: the venv's ad-hoc signed python3.12 changes fingerprint with every rebuild. So the
+agent starts `OpLocalDaemon.app`, a few lines of C (`op_local_runner.c`) signed with a real
+identity, which forks the interpreter and stays alive as its parent: TCC holds the
+launcher responsible for the child, so the child uses the launcher's grant.
 
-The launcher runs one fixed command, the Python baked in at compile time, and takes no
-arguments. A launcher signed with a real identity that ran whatever it was handed would
-let any process of the user borrow that identity.
+The launcher runs one fixed command, the Python baked in at compile time, takes no
+arguments and passes on a filtered environment. A launcher holding Full Disk Access that
+ran whatever it was handed would lend that access to any process of the user. The
+interpreter and the code it imports remain writable by the user, though: that exposure
+is accepted, not solved, here.
 
 Building follows `enclave.py`: compile on demand, rebuild only when something changed.
 Unlike the enclave helper, a bundle is a directory the running agent may be executing
-from, so it is assembled next to its final place and swapped in by renaming; a failed
-build leaves the bundle in place untouched.
+from, so it is assembled in a private temporary directory next to its final place,
+checked, then swapped in by renaming; a failed build leaves the bundle in place untouched.
 
 Signing identity: `OP_LOCAL_SIGN_IDENTITY` (a name or a SHA-1) if set, otherwise the first
 codesigning certificate in the keychain among Developer ID Application, Apple Development
-and Apple Distribution, otherwise ad hoc. Ad hoc reproduces the failure this module
-exists to fix, so it is announced as such. Identities are always passed to `codesign` as
-SHA-1: two valid certificates with the same name make a name ambiguous.
+and Apple Distribution, otherwise ad hoc. An ad-hoc launcher's fingerprint changes on every
+rebuild, so the Full Disk Access grant would have to be renewed each time: it is announced
+as such. Identities are always passed to `codesign` as SHA-1: two valid certificates with
+the same name make a name ambiguous.
 """
 
 from __future__ import annotations
@@ -198,8 +202,8 @@ def build_runner(
     clang = _find_clang(run)
     if identity.ad_hoc:
         log.warning(
-            "signing the launcher ad hoc: launchd will probably refuse to start it "
-            "(empty launch constraint); set %s to a codesigning identity",
+            "signing the launcher ad hoc: its Full Disk Access grant will not survive a "
+            "rebuild; set %s to a codesigning identity",
             ENV_IDENTITY,
         )
 
