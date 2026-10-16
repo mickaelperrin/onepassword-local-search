@@ -1,0 +1,268 @@
+"""The signed launcher the login agent starts, built and signed on `daemon install`.
+
+Why a launcher at all. After the macOS 27.0.1 update launchd refused to start the daemon
+(`authorization denied`, no Python line ever ran): Background Task Management had
+generated a launch constraint with an empty cdhash list for the agent, whose executable
+was the venv's ad-hoc signed python3.12. An executable signed with a real identity gets a
+constraint keyed on its identifier and team, which survives rebuilds. So the agent starts
+`OpLocalDaemon.app`, a few lines of C (`op_local_runner.c`) that forks the interpreter
+and stays alive as its parent; the interpreter itself needs no identity.
+
+The launcher runs one fixed command, the Python baked in at compile time, and takes no
+arguments. A launcher signed with a real identity that ran whatever it was handed would
+let any process of the user borrow that identity.
+
+Building follows `enclave.py`: compile on demand, rebuild only when something changed.
+Unlike the enclave helper, a bundle is a directory the running agent may be executing
+from, so it is assembled next to its final place and swapped in by renaming; a failed
+build leaves the bundle in place untouched.
+
+Signing identity: `OP_LOCAL_SIGN_IDENTITY` (a name or a SHA-1) if set, otherwise the first
+codesigning certificate in the keychain among Developer ID Application, Apple Development
+and Apple Distribution, otherwise ad hoc. Ad hoc reproduces the failure this module
+exists to fix, so it is announced as such. Identities are always passed to `codesign` as
+SHA-1: two valid certificates with the same name make a name ambiguous.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+APP_NAME = "OpLocalDaemon"
+BUNDLE_ID = "fr.dkod.op-local.daemon"
+APPS_DIR = Path.home() / "Applications"
+RUNNER_SOURCE = Path(__file__).with_name("op_local_runner.c")
+
+ENV_IDENTITY = "OP_LOCAL_SIGN_IDENTITY"
+AD_HOC = "-"
+#: Best first. A Developer ID certificate is the one whose constraint survives rebuilds
+#: across machines; Apple Development works locally.
+IDENTITY_PREFERENCE = ("Developer ID Application", "Apple Development", "Apple Distribution")
+
+BUILD_TIMEOUT_S = 300
+CLANG_FALLBACK = "/usr/bin/clang"
+
+_IDENTITY_LINE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$')
+
+#: Same shape as `subprocess.run`, injectable so the tests never touch clang or codesign.
+Run = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+class RunnerError(Exception):
+    """The launcher could not be built or signed. Carries the failing command's stderr."""
+
+
+@dataclass(frozen=True)
+class Identity:
+    sha1: str
+    name: str
+
+    @property
+    def ad_hoc(self) -> bool:
+        return self.sha1 == AD_HOC
+
+
+@dataclass(frozen=True)
+class BuiltRunner:
+    app: Path
+    binary: Path
+    identity: Identity
+    rebuilt: bool
+
+
+def app_path(apps_dir: Path | None = None) -> Path:
+    return (apps_dir or APPS_DIR) / f"{APP_NAME}.app"
+
+
+def choose_identity(run: Run = subprocess.run, environ: Mapping[str, str] = os.environ) -> Identity:
+    wanted = (environ.get(ENV_IDENTITY) or "").strip()
+    if wanted == AD_HOC:
+        return Identity(AD_HOC, "ad hoc")
+
+    available = _list_identities(run)
+    if wanted:
+        for identity in available:
+            if wanted.upper() == identity.sha1 or wanted == identity.name:
+                return identity
+        # A fragment of the name is accepted when it picks exactly one certificate.
+        partial = [i for i in available if wanted in i.name]
+        if len(partial) == 1:
+            return partial[0]
+        raise RunnerError(
+            f"{ENV_IDENTITY}={wanted!r} matches "
+            f"{'no' if not partial else 'several'} codesigning identity in the keychain"
+        )
+
+    for prefix in IDENTITY_PREFERENCE:
+        for identity in available:
+            if identity.name.startswith(prefix):
+                return identity
+    return Identity(AD_HOC, "ad hoc")
+
+
+def _list_identities(run: Run) -> list[Identity]:
+    try:
+        result = run(
+            ["security", "find-identity", "-v", "-p", "codesigning"],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    found = []
+    for line in result.stdout.splitlines():
+        match = _IDENTITY_LINE.match(line)
+        if match:
+            found.append(Identity(match.group(1).upper(), match.group(2)))
+    return found
+
+
+def info_plist() -> bytes:
+    return plistlib.dumps(
+        {
+            "CFBundleIdentifier": BUNDLE_ID,
+            "CFBundleName": APP_NAME,
+            "CFBundleDisplayName": "op-local",
+            "CFBundleExecutable": APP_NAME,
+            "CFBundlePackageType": "APPL",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "LSBackgroundOnly": True,
+        }
+    )
+
+
+def build_stamp(python: str, identity: Identity) -> dict[str, str]:
+    """Everything the bundle's content depends on. Sealed inside the bundle, so it cannot
+    drift from what was actually built."""
+    return {
+        "source_sha256": hashlib.sha256(RUNNER_SOURCE.read_bytes()).hexdigest(),
+        "python": python,
+        "identity_sha1": identity.sha1,
+        "info_plist_sha256": hashlib.sha256(info_plist()).hexdigest(),
+    }
+
+
+def needs_rebuild(app: Path, stamp: dict[str, str], run: Run = subprocess.run) -> bool:
+    try:
+        if json.loads(_stamp_file(app).read_text()) != stamp:
+            return True
+    except (OSError, ValueError):
+        return True
+    if not (app / "Contents/MacOS" / APP_NAME).exists():
+        return True
+    return _run(run, ["codesign", "--verify", "--strict", str(app)], check=False).returncode != 0
+
+
+def build_runner(
+    python: str,
+    *,
+    apps_dir: Path | None = None,
+    run: Run = subprocess.run,
+    environ: Mapping[str, str] = os.environ,
+) -> BuiltRunner:
+    """Make sure `OpLocalDaemon.app` is built for `python` and signed, and say where it is."""
+    if not os.path.isabs(python):
+        raise RunnerError(f"the interpreter must be an absolute path, got {python!r}")
+
+    app = app_path(apps_dir)
+    binary = app / "Contents/MacOS" / APP_NAME
+    identity = choose_identity(run, environ)
+    stamp = build_stamp(python, identity)
+    if not needs_rebuild(app, stamp, run):
+        return BuiltRunner(app, binary, identity, rebuilt=False)
+
+    clang = _find_clang()
+    if identity.ad_hoc:
+        log.warning(
+            "signing the launcher ad hoc: launchd will probably refuse to start it "
+            "(empty launch constraint); set %s to a codesigning identity",
+            ENV_IDENTITY,
+        )
+
+    app.parent.mkdir(parents=True, exist_ok=True)
+    building = app.with_name(f"{app.name}.building")
+    old = app.with_name(f"{app.name}.old")
+    shutil.rmtree(building, ignore_errors=True)
+    try:
+        (building / "Contents/MacOS").mkdir(parents=True)
+        (building / "Contents/Resources").mkdir()
+        (building / "Contents/Info.plist").write_bytes(info_plist())
+        _stamp_file(building).write_text(json.dumps(stamp, sort_keys=True))
+        _run(run, [
+            clang, "-O2", "-Wall", "-Wextra",
+            f'-DOP_LOCAL_PYTHON="{_c_escape(python)}"',
+            str(RUNNER_SOURCE), "-o", str(building / "Contents/MacOS" / APP_NAME),
+        ])
+        if identity.ad_hoc:
+            sign = ["codesign", "--force", "-s", AD_HOC, str(building)]
+        else:
+            sign = ["codesign", "--force", "--options", "runtime", "--timestamp",
+                    "-s", identity.sha1, str(building)]
+        _run(run, sign)
+        _run(run, ["codesign", "--verify", "--strict", str(building)])
+
+        shutil.rmtree(old, ignore_errors=True)
+        if app.exists():
+            os.rename(app, old)
+        try:
+            os.rename(building, app)
+        except OSError:
+            if old.exists():
+                os.rename(old, app)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+    except (OSError, RunnerError) as exc:
+        shutil.rmtree(building, ignore_errors=True)
+        if isinstance(exc, RunnerError):
+            raise
+        raise RunnerError(f"cannot build {app}: {exc}") from exc
+    return BuiltRunner(app, binary, identity, rebuilt=True)
+
+
+def remove_runner(apps_dir: Path | None = None) -> bool:
+    app = app_path(apps_dir)
+    existed = app.exists()
+    shutil.rmtree(app, ignore_errors=True)
+    return existed
+
+
+def _stamp_file(app: Path) -> Path:
+    return app / "Contents/Resources/build-stamp.json"
+
+
+def _find_clang() -> str:
+    clang = shutil.which("clang") or CLANG_FALLBACK
+    if not Path(clang).exists():
+        raise RunnerError("clang not found: install the Command Line Tools with `xcode-select --install`")
+    return clang
+
+
+def _c_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _run(run: Run, command: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+    try:
+        result = run(command, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RunnerError(f"{command[0]} could not run: {exc}") from exc
+    if check and result.returncode != 0:
+        raise RunnerError(
+            f"{command[0]} failed (exit {result.returncode}): {(result.stderr or '').strip()}"
+        )
+    return result

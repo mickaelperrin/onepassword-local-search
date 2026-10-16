@@ -15,7 +15,9 @@ from pathlib import Path
 
 import pytest
 
-RUNNER_SOURCE = Path(__file__).parents[1] / "macos" / "op_local_runner.c"
+from onepassword_local_search.macos import runner
+
+RUNNER_SOURCE = runner.RUNNER_SOURCE
 
 needs_clang = pytest.mark.skipif(shutil.which("clang") is None, reason="clang is not installed")
 
@@ -132,3 +134,206 @@ def test_the_launcher_cannot_be_compiled_without_a_target(tmp_path):
 
     assert completed.returncode != 0
     assert "OP_LOCAL_PYTHON" in completed.stderr
+
+
+# --- Identity choice and rebuild logic (S2) -----------------------------------------
+
+DEVELOPMENT = "A" * 40
+DEVELOPER_ID = "B" * 40
+IDENTITIES = (
+    f'  1) {DEVELOPMENT} "Apple Development: Jane Doe (7YKP3734K2)"\n'
+    f'  2) {DEVELOPER_ID} "Developer ID Application: Jane Doe (A48FV2X6HA)"\n'
+    "     2 valid identities found\n"
+)
+PYTHON = "/v/bin/python"
+
+
+class FakeRun:
+    """Stands in for `subprocess.run`: records every command, builds nothing."""
+
+    def __init__(self, identities: str = IDENTITIES, fail: dict[str, str] | None = None):
+        self.identities = identities
+        self.fail = fail or {}
+        #: How many `codesign --verify` calls fail before they start passing again.
+        self.failing_verifications = 0
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command, **_kwargs):
+        self.calls.append(list(command))
+        name = command[0]
+        signing = name == "codesign" and "--verify" not in command
+        if name in self.fail and (name != "codesign" or signing):
+            return subprocess.CompletedProcess(command, 1, "", self.fail[name])
+        if name == "security":
+            return subprocess.CompletedProcess(command, 0, self.identities, "")
+        if name == "clang":
+            Path(command[command.index("-o") + 1]).write_bytes(b"binary")
+        if name == "codesign" and "--verify" in command and self.failing_verifications > 0:
+            self.failing_verifications -= 1
+            return subprocess.CompletedProcess(command, 1, "", "invalid signature")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def named(self, name: str, flag: str | None = None) -> list[list[str]]:
+        return [c for c in self.calls if c[0] == name and (flag is None or flag in c)]
+
+
+@pytest.fixture
+def clang_present(monkeypatch):
+    monkeypatch.setattr(runner, "_find_clang", lambda: "clang")
+
+
+def build(tmp_path, run, python=PYTHON, environ=None):
+    return runner.build_runner(python, apps_dir=tmp_path / "Applications", run=run, environ=environ or {})
+
+
+def test_developer_id_is_preferred_over_apple_development():
+    assert runner.choose_identity(FakeRun(), {}) == runner.Identity(DEVELOPER_ID, "Developer ID Application: Jane Doe (A48FV2X6HA)")
+
+
+def test_apple_development_is_used_when_it_is_the_only_certificate():
+    only = f'  1) {DEVELOPMENT} "Apple Development: Jane Doe (7YKP3734K2)"\n'
+
+    assert runner.choose_identity(FakeRun(only), {}).sha1 == DEVELOPMENT
+
+
+def test_no_certificate_means_ad_hoc():
+    assert runner.choose_identity(FakeRun(""), {}).ad_hoc
+
+
+def test_an_unreadable_keychain_means_ad_hoc():
+    assert runner.choose_identity(FakeRun(fail={"security": "boom"}), {}).ad_hoc
+
+
+@pytest.mark.parametrize(
+    "wanted",
+    [DEVELOPMENT, DEVELOPMENT.lower(), "Apple Development: Jane Doe (7YKP3734K2)", "7YKP3734K2"],
+    ids=["sha1", "sha1-lowercase", "full-name", "unique-fragment"],
+)
+def test_the_environment_override_wins_and_resolves_to_a_sha1(wanted):
+    chosen = runner.choose_identity(FakeRun(), {runner.ENV_IDENTITY: wanted})
+
+    assert chosen.sha1 == DEVELOPMENT
+
+
+def test_the_override_can_force_ad_hoc():
+    assert runner.choose_identity(FakeRun(), {runner.ENV_IDENTITY: "-"}).ad_hoc
+
+
+@pytest.mark.parametrize("wanted", ["Nobody", "Jane Doe"], ids=["no-match", "ambiguous-fragment"])
+def test_an_override_matching_nothing_or_several_certificates_is_refused(wanted):
+    with pytest.raises(runner.RunnerError, match="codesigning identity"):
+        runner.choose_identity(FakeRun(), {runner.ENV_IDENTITY: wanted})
+
+
+def test_first_build_compiles_signs_and_lays_out_the_bundle(tmp_path, clang_present):
+    fake = FakeRun()
+
+    built = build(tmp_path, fake)
+
+    assert built.rebuilt
+    assert built.binary == tmp_path / "Applications/OpLocalDaemon.app/Contents/MacOS/OpLocalDaemon"
+    assert built.binary.read_bytes() == b"binary"
+    (compile_call,) = fake.named("clang")
+    assert f'-DOP_LOCAL_PYTHON="{PYTHON}"' in compile_call
+    sign = fake.named("codesign", "--force")[0]
+    assert sign[sign.index("-s") + 1] == DEVELOPER_ID
+    assert "--options" in sign and "--timestamp" in sign
+    assert (built.app / "Contents/Info.plist").exists()
+    assert not built.app.with_name("OpLocalDaemon.app.building").exists()
+
+
+def test_an_unchanged_second_build_neither_compiles_nor_signs(tmp_path, clang_present):
+    build(tmp_path, FakeRun())
+    second = FakeRun()
+
+    built = build(tmp_path, second)
+
+    assert not built.rebuilt
+    assert second.named("clang") == []
+    assert second.named("codesign", "--force") == []
+    assert second.named("codesign", "--verify")
+
+
+@pytest.mark.parametrize("change", ["source", "python", "identity", "signature"])
+def test_any_change_that_alters_the_bundle_triggers_a_rebuild(tmp_path, clang_present, monkeypatch, change):
+    build(tmp_path, FakeRun())
+    second = FakeRun()
+    python, environ = PYTHON, {}
+    if change == "source":
+        edited = tmp_path / "op_local_runner.c"
+        edited.write_text(runner.RUNNER_SOURCE.read_text() + "\n/* edited */\n")
+        monkeypatch.setattr(runner, "RUNNER_SOURCE", edited)
+    elif change == "python":
+        python = "/other/bin/python"
+    elif change == "identity":
+        environ = {runner.ENV_IDENTITY: DEVELOPMENT}
+    else:
+        # The installed bundle no longer verifies; the freshly built one does.
+        second.failing_verifications = 1
+
+    built = build(tmp_path, second, python=python, environ=environ)
+
+    assert built.rebuilt
+    assert second.named("clang")
+
+
+def test_ad_hoc_signing_is_announced_and_has_no_timestamp(tmp_path, clang_present, caplog):
+    fake = FakeRun("")
+
+    with caplog.at_level("WARNING"):
+        built = build(tmp_path, fake)
+
+    sign = fake.named("codesign", "--force")[0]
+    assert sign[sign.index("-s") + 1] == "-"
+    assert "--timestamp" not in sign
+    assert built.identity.ad_hoc
+    assert "launchd will probably refuse" in caplog.text
+
+
+def test_a_missing_clang_is_reported_with_the_remedy(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(runner, "CLANG_FALLBACK", str(tmp_path / "no-clang"))
+
+    with pytest.raises(runner.RunnerError, match="xcode-select --install"):
+        build(tmp_path, FakeRun())
+
+
+@pytest.mark.parametrize("tool", ["clang", "codesign"])
+def test_a_failing_tool_surfaces_its_stderr(tmp_path, clang_present, tool):
+    with pytest.raises(runner.RunnerError, match="timestamp service unreachable"):
+        build(tmp_path, FakeRun(fail={tool: "timestamp service unreachable"}))
+
+
+def test_a_failed_rebuild_leaves_the_running_bundle_untouched(tmp_path, clang_present):
+    first = build(tmp_path, FakeRun())
+    stamp_before = (first.app / "Contents/Resources/build-stamp.json").read_text()
+
+    with pytest.raises(runner.RunnerError):
+        build(tmp_path, FakeRun(fail={"codesign": "keychain is locked"}), python="/other/bin/python")
+
+    assert (first.app / "Contents/Resources/build-stamp.json").read_text() == stamp_before
+    assert first.binary.exists()
+    assert not first.app.with_name("OpLocalDaemon.app.building").exists()
+    assert not first.app.with_name("OpLocalDaemon.app.old").exists()
+
+
+def test_a_relative_interpreter_path_is_refused(tmp_path):
+    with pytest.raises(runner.RunnerError, match="absolute"):
+        build(tmp_path, FakeRun(), python="python")
+
+
+def test_quotes_and_backslashes_in_the_interpreter_path_are_escaped(tmp_path, clang_present):
+    fake = FakeRun()
+
+    build(tmp_path, fake, python='/v/we"ird\\bin/python')
+
+    (compile_call,) = fake.named("clang")
+    assert '-DOP_LOCAL_PYTHON="/v/we\\"ird\\\\bin/python"' in compile_call
+
+
+def test_remove_runner_deletes_the_bundle(tmp_path, clang_present):
+    built = build(tmp_path, FakeRun())
+
+    assert runner.remove_runner(tmp_path / "Applications")
+    assert not built.app.exists()
+    assert not runner.remove_runner(tmp_path / "Applications")
