@@ -34,6 +34,8 @@ import plistlib
 import re
 import shutil
 import subprocess
+import tempfile
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,7 +54,14 @@ AD_HOC = "-"
 IDENTITY_PREFERENCE = ("Developer ID Application", "Apple Development", "Apple Distribution")
 
 BUILD_TIMEOUT_S = 300
-CLANG_FALLBACK = "/usr/bin/clang"
+#: Absolute paths, never a PATH lookup: the shell's PATH includes directories the user
+#: (or anything running as the user) can write, and a planted `clang` would produce the
+#: binary this module then signs with the user's identity.
+CODESIGN = "/usr/bin/codesign"
+SECURITY = "/usr/bin/security"
+#: The Command Line Tools shim, not the toolchain binary `xcrun --find clang` returns:
+#: called directly, that one has no SDK and cannot find <errno.h>.
+CLANG = "/usr/bin/clang"
 
 _IDENTITY_LINE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$')
 
@@ -115,7 +124,7 @@ def choose_identity(run: Run = subprocess.run, environ: Mapping[str, str] = os.e
 def _list_identities(run: Run) -> list[Identity]:
     try:
         result = run(
-            ["security", "find-identity", "-v", "-p", "codesigning"],
+            [SECURITY, "find-identity", "-v", "-p", "codesigning"],
             capture_output=True, text=True, timeout=60, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -165,7 +174,7 @@ def needs_rebuild(app: Path, stamp: dict[str, str], run: Run = subprocess.run) -
         return True
     if not (app / "Contents/MacOS" / APP_NAME).exists():
         return True
-    return _run(run, ["codesign", "--verify", "--strict", str(app)], check=False).returncode != 0
+    return _run(run, [CODESIGN, "--verify", "--strict", str(app)], check=False).returncode != 0
 
 
 def build_runner(
@@ -186,7 +195,7 @@ def build_runner(
     if not needs_rebuild(app, stamp, run):
         return BuiltRunner(app, binary, identity, rebuilt=False)
 
-    clang = _find_clang()
+    clang = _find_clang(run)
     if identity.ad_hoc:
         log.warning(
             "signing the launcher ad hoc: launchd will probably refuse to start it "
@@ -195,9 +204,14 @@ def build_runner(
         )
 
     app.parent.mkdir(parents=True, exist_ok=True)
-    building = app.with_name(f"{app.name}.building")
-    old = app.with_name(f"{app.name}.old")
-    shutil.rmtree(building, ignore_errors=True)
+    if app.is_symlink():
+        raise RunnerError(f"{app} is a symbolic link; refusing to build over it")
+    # A fresh private directory (0700, unpredictable name) next to the destination, so
+    # the final rename stays on one filesystem and nothing of the user's can be waiting
+    # at a known path to be followed, written into, or signed.
+    workdir = Path(tempfile.mkdtemp(prefix=f".{APP_NAME}.", dir=app.parent))
+    building = workdir / app.name
+    previous = workdir / "previous.app"
     try:
         (building / "Contents/MacOS").mkdir(parents=True)
         (building / "Contents/Resources").mkdir()
@@ -209,29 +223,43 @@ def build_runner(
             str(RUNNER_SOURCE), "-o", str(building / "Contents/MacOS" / APP_NAME),
         ])
         if identity.ad_hoc:
-            sign = ["codesign", "--force", "-s", AD_HOC, str(building)]
+            sign = [CODESIGN, "--force", "-s", AD_HOC, str(building)]
         else:
-            sign = ["codesign", "--force", "--options", "runtime", "--timestamp",
+            sign = [CODESIGN, "--force", "--options", "runtime", "--timestamp",
                     "-s", identity.sha1, str(building)]
         _run(run, sign)
-        _run(run, ["codesign", "--verify", "--strict", str(building)])
+        _run(run, [CODESIGN, "--verify", "--strict", str(building)])
+        _check_signed_as(run, building, identity)
 
-        shutil.rmtree(old, ignore_errors=True)
         if app.exists():
-            os.rename(app, old)
+            os.rename(app, previous)
         try:
             os.rename(building, app)
         except OSError:
-            if old.exists():
-                os.rename(old, app)
+            if previous.exists():
+                os.rename(previous, app)
             raise
-        shutil.rmtree(old, ignore_errors=True)
-    except (OSError, RunnerError) as exc:
-        shutil.rmtree(building, ignore_errors=True)
-        if isinstance(exc, RunnerError):
-            raise
+    except OSError as exc:
         raise RunnerError(f"cannot build {app}: {exc}") from exc
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
     return BuiltRunner(app, binary, identity, rebuilt=True)
+
+
+def _check_signed_as(run: Run, bundle: Path, identity: Identity) -> None:
+    """What was signed is what was meant to be: right identifier, right certificate."""
+    details = _run(run, [CODESIGN, "-dvv", str(bundle)]).stderr or ""
+    lines = details.splitlines()
+    if f"Identifier={BUNDLE_ID}" not in lines:
+        raise RunnerError(f"{bundle} is not signed as {BUNDLE_ID}")
+    if identity.ad_hoc:
+        if "Signature=adhoc" not in lines:
+            raise RunnerError(f"{bundle} was expected to be signed ad hoc")
+        return
+    authorities = [line.removeprefix("Authority=") for line in lines if line.startswith("Authority=")]
+    # Names with accents may come back composed from one tool and decomposed from another.
+    if not authorities or unicodedata.normalize("NFC", authorities[0]) != unicodedata.normalize("NFC", identity.name):
+        raise RunnerError(f"{bundle} is not signed by {identity.name}")
 
 
 def remove_runner(apps_dir: Path | None = None) -> bool:
@@ -245,11 +273,10 @@ def _stamp_file(app: Path) -> Path:
     return app / "Contents/Resources/build-stamp.json"
 
 
-def _find_clang() -> str:
-    clang = shutil.which("clang") or CLANG_FALLBACK
-    if not Path(clang).exists():
+def _find_clang(_run: Run) -> str:
+    if not Path(CLANG).exists():
         raise RunnerError("clang not found: install the Command Line Tools with `xcode-select --install`")
-    return clang
+    return CLANG
 
 
 def _c_escape(text: str) -> str:

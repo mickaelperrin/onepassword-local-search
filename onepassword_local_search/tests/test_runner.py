@@ -203,30 +203,44 @@ class FakeRun:
         self.fail = fail or {}
         #: How many `codesign --verify` calls fail before they start passing again.
         self.failing_verifications = 0
+        #: What `codesign -dvv` claims the bundle is, instead of what was signed.
+        self.reported_identifier: str | None = None
+        self.signed_with: str | None = None
         self.calls: list[list[str]] = []
 
     def __call__(self, command, **_kwargs):
         self.calls.append(list(command))
-        name = command[0]
-        signing = name == "codesign" and "--verify" not in command
+        name = Path(command[0]).name
+        signing = name == "codesign" and "--force" in command
         if name in self.fail and (name != "codesign" or signing):
             return subprocess.CompletedProcess(command, 1, "", self.fail[name])
         if name == "security":
             return subprocess.CompletedProcess(command, 0, self.identities, "")
         if name == "clang":
             Path(command[command.index("-o") + 1]).write_bytes(b"binary")
+        if signing:
+            self.signed_with = command[command.index("-s") + 1]
+        if name == "codesign" and "-dvv" in command:
+            return subprocess.CompletedProcess(command, 0, "", self._describe())
         if name == "codesign" and "--verify" in command and self.failing_verifications > 0:
             self.failing_verifications -= 1
             return subprocess.CompletedProcess(command, 1, "", "invalid signature")
         return subprocess.CompletedProcess(command, 0, "", "")
 
+    def _describe(self) -> str:
+        identifier = self.reported_identifier or runner.BUNDLE_ID
+        if self.signed_with == runner.AD_HOC:
+            return f"Identifier={identifier}\nSignature=adhoc\n"
+        names = {m.group(1): m.group(2) for m in map(runner._IDENTITY_LINE.match, self.identities.splitlines()) if m}
+        return f"Identifier={identifier}\nAuthority={names.get(self.signed_with, '?')}\nAuthority=Apple Root CA\n"
+
     def named(self, name: str, flag: str | None = None) -> list[list[str]]:
-        return [c for c in self.calls if c[0] == name and (flag is None or flag in c)]
+        return [c for c in self.calls if Path(c[0]).name == name and (flag is None or flag in c)]
 
 
 @pytest.fixture
 def clang_present(monkeypatch):
-    monkeypatch.setattr(runner, "_find_clang", lambda: "clang")
+    monkeypatch.setattr(runner, "_find_clang", lambda _run: "clang")
 
 
 def build(tmp_path, run, python=PYTHON, environ=None):
@@ -286,7 +300,7 @@ def test_first_build_compiles_signs_and_lays_out_the_bundle(tmp_path, clang_pres
     assert sign[sign.index("-s") + 1] == DEVELOPER_ID
     assert "--options" in sign and "--timestamp" in sign
     assert (built.app / "Contents/Info.plist").exists()
-    assert not built.app.with_name("OpLocalDaemon.app.building").exists()
+    assert [p.name for p in (tmp_path / "Applications").iterdir()] == ["OpLocalDaemon.app"]
 
 
 def test_an_unchanged_second_build_neither_compiles_nor_signs(tmp_path, clang_present):
@@ -338,8 +352,7 @@ def test_ad_hoc_signing_is_announced_and_has_no_timestamp(tmp_path, clang_presen
 
 
 def test_a_missing_clang_is_reported_with_the_remedy(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(runner, "CLANG_FALLBACK", str(tmp_path / "no-clang"))
+    monkeypatch.setattr(runner, "CLANG", str(tmp_path / "no-clang"))
 
     with pytest.raises(runner.RunnerError, match="xcode-select --install"):
         build(tmp_path, FakeRun())
@@ -360,8 +373,63 @@ def test_a_failed_rebuild_leaves_the_running_bundle_untouched(tmp_path, clang_pr
 
     assert (first.app / "Contents/Resources/build-stamp.json").read_text() == stamp_before
     assert first.binary.exists()
-    assert not first.app.with_name("OpLocalDaemon.app.building").exists()
-    assert not first.app.with_name("OpLocalDaemon.app.old").exists()
+    assert [p.name for p in (tmp_path / "Applications").iterdir()] == ["OpLocalDaemon.app"]
+
+
+def test_external_tools_are_called_by_absolute_path(tmp_path, clang_present):
+    fake = FakeRun()
+
+    build(tmp_path, fake)
+
+    for call in fake.calls:
+        if Path(call[0]).name in ("codesign", "security"):
+            assert call[0].startswith("/usr/bin/"), call
+
+
+def test_clang_is_the_system_shim_whatever_the_path(monkeypatch, tmp_path):
+    planted = tmp_path / "clang"
+    planted.write_text("")
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin")
+
+    assert runner._find_clang(FakeRun()) == "/usr/bin/clang"
+
+
+def test_a_bundle_signed_as_something_else_is_not_installed(tmp_path, clang_present):
+    fake = FakeRun()
+    fake.reported_identifier = "com.example.other"
+
+    with pytest.raises(runner.RunnerError, match="not signed as"):
+        build(tmp_path, fake)
+
+    assert not runner.app_path(tmp_path / "Applications").exists()
+
+
+def test_a_symlinked_bundle_path_is_refused(tmp_path, clang_present):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    apps = tmp_path / "Applications"
+    apps.mkdir()
+    (apps / "OpLocalDaemon.app").symlink_to(elsewhere)
+
+    with pytest.raises(runner.RunnerError, match="symbolic link"):
+        build(tmp_path, FakeRun())
+
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_planted_building_directory_is_never_followed(tmp_path, clang_present):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    apps = tmp_path / "Applications"
+    apps.mkdir()
+    # Where the previous implementation assembled the bundle: a symlink there used to
+    # be followed and then installed as the application.
+    (apps / "OpLocalDaemon.app.building").symlink_to(elsewhere)
+
+    built = build(tmp_path, FakeRun())
+
+    assert list(elsewhere.iterdir()) == []
+    assert not built.app.is_symlink()
 
 
 def test_a_relative_interpreter_path_is_refused(tmp_path):
