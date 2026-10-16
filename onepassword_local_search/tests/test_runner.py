@@ -6,6 +6,7 @@ command, so nothing is compiled or signed and no keychain is read.
 
 from __future__ import annotations
 
+import json
 import shutil
 import signal
 import subprocess
@@ -123,6 +124,52 @@ def test_any_argument_is_refused_without_starting_the_target(tmp_path):
 
     assert completed.returncode == 64
     assert not (tmp_path / "ran").exists()
+
+
+REPORTS_WHAT_IT_GOT = """
+import json, os, pathlib, sys
+(pathlib.Path(__file__).parent / "seen.json").write_text(
+    json.dumps({"argv": sys.argv[1:], "env": dict(os.environ)})
+)
+"""
+
+
+@needs_clang
+def test_only_allowed_variables_reach_the_child_and_path_is_fixed(tmp_path):
+    target = write_target(tmp_path, REPORTS_WHAT_IT_GOT)
+    launcher = compile_runner(tmp_path, str(target))
+    environment = {
+        "HOME": "/home/me",
+        "OP_LOCAL_STATE_DIR": "/state",
+        "OP_LOCAL_HARD_TTL": "60",
+        "PATH": "/evil/bin:/usr/bin",
+        "PYTHONPATH": "/evil/site",
+        "PYTHONINSPECT": "1",
+        "SOMETHING_ELSE": "x",
+    }
+
+    assert subprocess.run([str(launcher)], env=environment).returncode == 0
+
+    seen = json.loads((tmp_path / "seen.json").read_text())
+    # Variables the interpreter itself may add on startup do not matter: none of
+    # the caller's unlisted ones may come through.
+    for name in ("PYTHONPATH", "PYTHONINSPECT", "SOMETHING_ELSE"):
+        assert name not in seen["env"]
+    assert seen["env"]["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin"
+    assert seen["env"]["HOME"] == "/home/me"
+    assert seen["env"]["OP_LOCAL_STATE_DIR"] == "/state"
+    assert seen["env"]["OP_LOCAL_HARD_TTL"] == "60"
+
+
+@needs_clang
+def test_python_is_started_isolated_with_the_daemon_command(tmp_path):
+    target = write_target(tmp_path, REPORTS_WHAT_IT_GOT)
+    launcher = compile_runner(tmp_path, str(target))
+
+    subprocess.run([str(launcher)], check=True)
+
+    seen = json.loads((tmp_path / "seen.json").read_text())
+    assert seen["argv"] == ["-I", "-m", "onepassword_local_search", "daemon", "run"]
 
 
 @needs_clang
