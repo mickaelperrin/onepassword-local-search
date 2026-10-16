@@ -21,7 +21,7 @@ RUNNER_BINARY = "/x/OpLocalDaemon.app/Contents/MacOS/OpLocalDaemon"
 # --- The plist (S1) -----------------------------------------------------------------
 
 
-def test_with_a_launcher_the_agent_starts_it_alone_and_names_its_bundle(tmp_path, monkeypatch):
+def test_plist_with_a_launcher_starts_it_alone_and_names_its_bundle(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_LOCAL_RUNTIME_DIR", str(tmp_path / "run"))
 
     plist = launchd.build_plist(executable="/v/bin/python", runner=RUNNER_BINARY)
@@ -30,7 +30,7 @@ def test_with_a_launcher_the_agent_starts_it_alone_and_names_its_bundle(tmp_path
     assert plist["AssociatedBundleIdentifiers"] == [runner.BUNDLE_ID]
 
 
-def test_without_a_launcher_the_interpreter_is_started_directly(tmp_path, monkeypatch):
+def test_plist_without_a_launcher_starts_the_interpreter_directly(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_LOCAL_RUNTIME_DIR", str(tmp_path / "run"))
 
     plist = launchd.build_plist(executable="/v/bin/python")
@@ -39,7 +39,7 @@ def test_without_a_launcher_the_interpreter_is_started_directly(tmp_path, monkey
     assert "AssociatedBundleIdentifiers" not in plist
 
 
-def test_the_launcher_changes_nothing_else_in_the_plist(tmp_path, monkeypatch):
+def test_plist_launcher_changes_nothing_else(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_LOCAL_RUNTIME_DIR", str(tmp_path / "run"))
 
     direct = launchd.build_plist("/v/bin/python", idle_ttl=600, hard_ttl=1296000)
