@@ -15,10 +15,17 @@ ran whatever it was handed would lend that access to any process of the user. Th
 interpreter and the code it imports remain writable by the user, though: that exposure
 is accepted, not solved, here.
 
-Building follows `enclave.py`: compile on demand, rebuild only when something changed.
-Unlike the enclave helper, a bundle is a directory the running agent may be executing
-from, so it is assembled in a private temporary directory next to its final place,
-checked, then swapped in by renaming; a failed build leaves the bundle in place untouched.
+Two more things are baked in rather than taken from the environment, for the same reason:
+the directories the daemon keeps its files in, and the Secure Enclave helper. The helper
+receives the unlock keys in clear, so it is built here, at install time, into
+`Contents/Helpers`, signed with the same identity, and its code-directory hash is compiled
+into the launcher. The daemon checks that hash before running it (see `enclave.py`) instead
+of compiling a helper into a directory anyone of the user's processes can write.
+
+Building follows the same idea as `enclave.py`: compile on demand, rebuild only when
+something changed. A bundle is a directory the running agent may be executing from, so it
+is assembled in a private temporary directory next to its final place, checked, then
+swapped in by renaming; a failed build leaves the bundle in place untouched.
 
 What building cannot close: between the compiler writing the binary and `codesign` reading
 it, a process of the same user could swap the file, and the swapped file would be signed.
@@ -49,12 +56,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from onepassword_local_search.daemon import paths
+
 log = logging.getLogger(__name__)
 
 APP_NAME = "OpLocalDaemon"
 BUNDLE_ID = "fr.dkod.op-local.daemon"
 APPS_DIR = Path.home() / "Applications"
 RUNNER_SOURCE = Path(__file__).with_name("op_local_runner.c")
+#: The Secure Enclave helper travels inside the signed bundle (see `build_runner`).
+HELPER_SOURCE = Path(__file__).with_name("enclave_helper.swift")
+HELPER_NAME = "enclave-helper"
+HELPER_ID = f"{BUNDLE_ID}.enclave-helper"
 
 ENV_IDENTITY = "OP_LOCAL_SIGN_IDENTITY"
 AD_HOC = "-"
@@ -68,6 +81,7 @@ BUILD_TIMEOUT_S = 300
 #: binary this module then signs with the user's identity.
 CODESIGN = "/usr/bin/codesign"
 SECURITY = "/usr/bin/security"
+SWIFTC = "/usr/bin/swiftc"
 #: The Command Line Tools shim, not the toolchain binary `xcrun --find clang` returns:
 #: called directly, that one has no SDK and cannot find <errno.h>.
 CLANG = "/usr/bin/clang"
@@ -79,6 +93,7 @@ TOOL_ENV_KEEP = ("HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYP
 TOOL_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 _IDENTITY_LINE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$')
+_CDHASH_LINE = re.compile(r"^CDHash=([0-9a-f]{40})$", re.MULTILINE)
 
 #: Same shape as `subprocess.run`, injectable so the tests never touch clang or codesign.
 Run = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -104,10 +119,16 @@ class BuiltRunner:
     binary: Path
     identity: Identity
     rebuilt: bool
+    #: The Secure Enclave helper inside the bundle; None when there was no `swiftc` to build it.
+    helper: Path | None = None
 
 
 def app_path(apps_dir: Path | None = None) -> Path:
     return (apps_dir or APPS_DIR) / f"{APP_NAME}.app"
+
+
+def helper_path(app: Path) -> Path:
+    return app / "Contents/Helpers" / HELPER_NAME
 
 
 def choose_identity(run: Run = subprocess.run, environ: Mapping[str, str] = os.environ) -> Identity:
@@ -170,12 +191,17 @@ def info_plist() -> bytes:
     )
 
 
-def build_stamp(python: str, identity: Identity) -> dict[str, str]:
+def build_stamp(
+    python: str, identity: Identity, runtime_dir: Path, state_dir: Path, with_helper: bool
+) -> dict[str, str]:
     """Everything the bundle's content depends on. Sealed inside the bundle, so it cannot
     drift from what was actually built."""
     return {
         "source_sha256": hashlib.sha256(RUNNER_SOURCE.read_bytes()).hexdigest(),
+        "helper_source_sha256": hashlib.sha256(HELPER_SOURCE.read_bytes()).hexdigest() if with_helper else "",
         "python": python,
+        "runtime_dir": str(runtime_dir),
+        "state_dir": str(state_dir),
         "identity_sha1": identity.sha1,
         "info_plist_sha256": hashlib.sha256(info_plist()).hexdigest(),
     }
@@ -199,7 +225,8 @@ def signed_as(run: Run, bundle: Path, identity: Identity) -> bool:
     it is internally consistent; that is what the requirement is for. An ad-hoc identity has no
     certificate to test, so the signature kind is read instead.
     """
-    check = [CODESIGN, "--verify", "--strict", "-R", "=" + designated_requirement(identity), str(bundle)]
+    # --deep: the Secure Enclave helper inside the bundle is nested code and must verify too.
+    check = [CODESIGN, "--verify", "--deep", "--strict", "-R", "=" + designated_requirement(identity), str(bundle)]
     if _run(run, check, check=False).returncode != 0:
         return False
     if identity.ad_hoc:
@@ -225,19 +252,38 @@ def build_runner(
     apps_dir: Path | None = None,
     run: Run = subprocess.run,
     environ: Mapping[str, str] = os.environ,
+    runtime_dir: Path | None = None,
+    state_dir: Path | None = None,
 ) -> BuiltRunner:
-    """Make sure `OpLocalDaemon.app` is built for `python` and signed, and say where it is."""
+    """Make sure `OpLocalDaemon.app` is built for `python` and signed, and say where it is.
+
+    Besides the interpreter, the bundle bakes in where the daemon keeps its files
+    (`runtime_dir`, `state_dir`, defaulting to the daemon's own) and carries the Secure
+    Enclave helper, signed with the same identity. The launcher is told the helper's path and
+    code-directory hash at compile time; the daemon checks the hash before every use, so a
+    helper swapped for another program is refused instead of being handed the unlock keys.
+    """
     if not os.path.isabs(python):
         raise RunnerError(f"the interpreter must be an absolute path, got {python!r}")
+    runtime_dir = Path(runtime_dir) if runtime_dir else paths.runtime_dir()
+    state_dir = Path(state_dir) if state_dir else paths.state_dir()
+    for directory in (runtime_dir, state_dir):
+        if not directory.is_absolute():
+            raise RunnerError(f"{directory} must be an absolute path")
 
     app = app_path(apps_dir)
     binary = app / "Contents/MacOS" / APP_NAME
     identity = choose_identity(run, environ)
-    stamp = build_stamp(python, identity)
+    swiftc = _find_swiftc()
+    stamp = build_stamp(python, identity, runtime_dir, state_dir, with_helper=swiftc is not None)
+    final_helper = helper_path(app) if swiftc else None
     if not needs_rebuild(app, stamp, identity, run):
-        return BuiltRunner(app, binary, identity, rebuilt=False)
+        return BuiltRunner(app, binary, identity, rebuilt=False, helper=final_helper)
 
     clang = _find_clang(run)
+    if swiftc is None:
+        log.warning("no swiftc: the launcher is built without the Secure Enclave helper, "
+                    "so the unlock keys will not survive a restart")
     if identity.ad_hoc:
         log.warning(
             "signing the launcher ad hoc: its Full Disk Access grant will not survive a "
@@ -260,19 +306,29 @@ def build_runner(
         (building / "Contents/Resources").mkdir()
         (building / "Contents/Info.plist").write_bytes(info_plist())
         _stamp_file(building).write_text(json.dumps(stamp, sort_keys=True))
+
+        baked = {
+            "OP_LOCAL_PYTHON": python,
+            "OP_LOCAL_RUNTIME_DIR": str(runtime_dir),
+            "OP_LOCAL_STATE_DIR": str(state_dir),
+            # Empty, not absent, when there is no helper: the daemon must not go and build
+            # one of its own in a directory anyone can write to.
+            "OP_LOCAL_ENCLAVE_HELPER": "",
+        }
+        if swiftc is not None:
+            built_helper = helper_path(building)
+            built_helper.parent.mkdir()
+            _run(run, [swiftc, "-O", str(HELPER_SOURCE), "-o", str(built_helper)])
+            _run(run, _sign_command(identity, built_helper, identifier=HELPER_ID))
+            baked["OP_LOCAL_ENCLAVE_HELPER"] = str(final_helper)
+            baked["OP_LOCAL_ENCLAVE_CDHASH"] = _cdhash(run, built_helper)
+
         _run(run, [
             clang, "-O2", "-Wall", "-Wextra",
-            f'-DOP_LOCAL_PYTHON="{_c_escape(python)}"',
+            *[f'-D{name}="{_c_escape(value)}"' for name, value in baked.items()],
             str(RUNNER_SOURCE), "-o", str(building / "Contents/MacOS" / APP_NAME),
         ])
-        if identity.ad_hoc:
-            # Hardened runtime here too: without it dyld honours DYLD_INSERT_LIBRARIES in
-            # the launcher itself, the process that carries the grant.
-            sign = [CODESIGN, "--force", "--options", "runtime", "-s", AD_HOC, str(building)]
-        else:
-            sign = [CODESIGN, "--force", "--options", "runtime", "--timestamp",
-                    "-s", identity.sha1, str(building)]
-        _run(run, sign)
+        _run(run, _sign_command(identity, building))
         _run(run, [CODESIGN, "--verify", "--strict", str(building)])
         if not signed_as(run, building, identity):
             raise RunnerError(f"{building} is not signed as {BUNDLE_ID} by {identity.name}")
@@ -298,7 +354,26 @@ def build_runner(
     finally:
         if not keep_workdir:
             shutil.rmtree(workdir, ignore_errors=True)
-    return BuiltRunner(app, binary, identity, rebuilt=True)
+    return BuiltRunner(app, binary, identity, rebuilt=True, helper=final_helper)
+
+
+def _sign_command(identity: Identity, target: Path, identifier: str | None = None) -> list[str]:
+    command = [CODESIGN, "--force", "--options", "runtime"]
+    # Hardened runtime on an ad-hoc signature too: without it dyld honours
+    # DYLD_INSERT_LIBRARIES in the process that carries the grant.
+    if not identity.ad_hoc:
+        command.append("--timestamp")
+    if identifier:
+        command += ["--identifier", identifier]
+    return command + ["-s", AD_HOC if identity.ad_hoc else identity.sha1, str(target)]
+
+
+def _cdhash(run: Run, target: Path) -> str:
+    details = _run(run, [CODESIGN, "-dvvv", str(target)]).stderr or ""
+    found = _CDHASH_LINE.search(details)
+    if found is None:
+        raise RunnerError(f"codesign did not report a CDHash for {target}")
+    return found.group(1)
 
 
 def remove_runner(apps_dir: Path | None = None) -> bool:
@@ -310,6 +385,10 @@ def remove_runner(apps_dir: Path | None = None) -> bool:
 
 def _stamp_file(app: Path) -> Path:
     return app / "Contents/Resources/build-stamp.json"
+
+
+def _find_swiftc() -> str | None:
+    return SWIFTC if Path(SWIFTC).exists() else None
 
 
 def _find_clang(_run: Run) -> str:

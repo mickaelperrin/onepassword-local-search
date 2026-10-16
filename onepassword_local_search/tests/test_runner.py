@@ -27,10 +27,12 @@ needs_clang = pytest.mark.skipif(shutil.which("clang") is None, reason="clang is
 # --- The launcher itself (S3) -------------------------------------------------------
 
 
-def compile_runner(directory: Path, target: str) -> Path:
+def compile_runner(directory: Path, target: str, **baked: str) -> Path:
+    """Compile the launcher for `target`; `baked` are further -DNAME="value" (OP_LOCAL_*)."""
     binary = directory / "launcher"
+    defines = [f'-D{name}="{value}"' for name, value in baked.items()]
     subprocess.run(
-        ["clang", "-O2", "-Wall", "-Wextra", f'-DOP_LOCAL_PYTHON="{target}"',
+        ["clang", "-O2", "-Wall", "-Wextra", f'-DOP_LOCAL_PYTHON="{target}"', *defines,
          str(RUNNER_SOURCE), "-o", str(binary)],
         check=True, capture_output=True,
     )
@@ -141,7 +143,6 @@ def test_only_allowed_variables_reach_the_child_and_path_is_fixed(tmp_path):
     launcher = compile_runner(tmp_path, str(target))
     environment = {
         "HOME": "/home/me",
-        "OP_LOCAL_STATE_DIR": "/state",
         "OP_LOCAL_HARD_TTL": "60",
         "PATH": "/evil/bin:/usr/bin",
         "PYTHONPATH": "/evil/site",
@@ -158,8 +159,56 @@ def test_only_allowed_variables_reach_the_child_and_path_is_fixed(tmp_path):
         assert name not in seen["env"]
     assert seen["env"]["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin"
     assert seen["env"]["HOME"] == "/home/me"
-    assert seen["env"]["OP_LOCAL_STATE_DIR"] == "/state"
     assert seen["env"]["OP_LOCAL_HARD_TTL"] == "60"
+
+
+@needs_clang
+def test_the_daemons_directories_and_helper_come_from_the_binary_not_the_caller(tmp_path):
+    target = write_target(tmp_path, REPORTS_WHAT_IT_GOT)
+    launcher = compile_runner(
+        tmp_path, str(target),
+        OP_LOCAL_RUNTIME_DIR="/baked/run", OP_LOCAL_STATE_DIR="/baked/state",
+        OP_LOCAL_ENCLAVE_HELPER="/baked/helper", OP_LOCAL_ENCLAVE_CDHASH="abc123",
+    )
+    # What `open -n --env ...`, `launchctl setenv` or a plist edit would try to impose.
+    attack = {
+        "OP_LOCAL_RUNTIME_DIR": "/evil/run", "OP_LOCAL_STATE_DIR": "/evil/state",
+        "OP_LOCAL_SOCKET": "/evil/sock", "OP_LOCAL_ENCLAVE_HELPER": "/evil/helper",
+        "OP_LOCAL_ENCLAVE_CDHASH": "evil",
+    }
+
+    assert subprocess.run([str(launcher)], env=attack).returncode == 0
+
+    seen = json.loads((tmp_path / "seen.json").read_text())["env"]
+    assert seen["OP_LOCAL_RUNTIME_DIR"] == "/baked/run"
+    assert seen["OP_LOCAL_STATE_DIR"] == "/baked/state"
+    assert seen["OP_LOCAL_ENCLAVE_HELPER"] == "/baked/helper"
+    assert seen["OP_LOCAL_ENCLAVE_CDHASH"] == "abc123"
+    assert "OP_LOCAL_SOCKET" not in seen
+
+
+@needs_clang
+def test_a_name_that_was_not_baked_is_not_taken_from_the_caller_either(tmp_path):
+    target = write_target(tmp_path, REPORTS_WHAT_IT_GOT)
+    launcher = compile_runner(tmp_path, str(target))
+
+    attack = {"OP_LOCAL_RUNTIME_DIR": "/evil/run", "OP_LOCAL_ENCLAVE_HELPER": "/evil/helper"}
+    assert subprocess.run([str(launcher)], env=attack).returncode == 0
+
+    seen = json.loads((tmp_path / "seen.json").read_text())["env"]
+    assert "OP_LOCAL_RUNTIME_DIR" not in seen
+    assert "OP_LOCAL_ENCLAVE_HELPER" not in seen
+
+
+@needs_clang
+def test_an_empty_baked_helper_reaches_the_child_as_an_empty_value(tmp_path):
+    target = write_target(tmp_path, REPORTS_WHAT_IT_GOT)
+    launcher = compile_runner(tmp_path, str(target), OP_LOCAL_ENCLAVE_HELPER="")
+
+    assert subprocess.run([str(launcher)]).returncode == 0
+
+    seen = json.loads((tmp_path / "seen.json").read_text())["env"]
+    assert seen["OP_LOCAL_ENCLAVE_HELPER"] == ""
 
 
 @needs_clang
@@ -194,6 +243,7 @@ IDENTITIES = (
     "     2 valid identities found\n"
 )
 PYTHON = "/v/bin/python"
+HELPER_CDHASH = "c" * 40
 
 
 class FakeRun:
@@ -219,10 +269,12 @@ class FakeRun:
             return subprocess.CompletedProcess(command, 1, "", self.fail[name])
         if name == "security":
             return subprocess.CompletedProcess(command, 0, self.identities, "")
-        if name == "clang":
-            Path(command[command.index("-o") + 1]).write_bytes(b"binary")
+        if name in ("clang", "swiftc"):
+            Path(command[command.index("-o") + 1]).write_bytes(b"binary" if name == "clang" else b"helper")
         if signing:
             self.signed_with = command[command.index("-s") + 1]
+        if name == "codesign" and "-dvvv" in command:
+            return subprocess.CompletedProcess(command, 0, "", f"Identifier=x\nCDHash={HELPER_CDHASH}\n")
         if name == "codesign" and "-dvv" in command:
             return subprocess.CompletedProcess(command, 0, "", self._describe())
         if name == "codesign" and "--verify" in command:
@@ -257,10 +309,24 @@ class FakeRun:
 @pytest.fixture
 def clang_present(monkeypatch):
     monkeypatch.setattr(runner, "_find_clang", lambda _run: "clang")
+    monkeypatch.setattr(runner, "_find_swiftc", lambda: runner.SWIFTC)
 
 
-def build(tmp_path, run, python=PYTHON, environ=None):
-    return runner.build_runner(python, apps_dir=tmp_path / "Applications", run=run, environ=environ or {})
+def build(tmp_path, run, python=PYTHON, environ=None, **kwargs):
+    kwargs.setdefault("runtime_dir", tmp_path / "run")
+    kwargs.setdefault("state_dir", tmp_path / "state")
+    return runner.build_runner(python, apps_dir=tmp_path / "Applications", run=run, environ=environ or {}, **kwargs)
+
+
+def defines(fake) -> dict[str, str]:
+    """The -DNAME="value" arguments the launcher was compiled with."""
+    (compile_call,) = fake.named("clang")
+    found = {}
+    for argument in compile_call:
+        if argument.startswith("-DOP_LOCAL_"):
+            name, _, value = argument[2:].partition("=")
+            found[name] = value.strip('"')
+    return found
 
 
 def test_developer_id_is_preferred_over_apple_development():
@@ -312,11 +378,114 @@ def test_first_build_compiles_signs_and_lays_out_the_bundle(tmp_path, clang_pres
     assert built.binary.read_bytes() == b"binary"
     (compile_call,) = fake.named("clang")
     assert f'-DOP_LOCAL_PYTHON="{PYTHON}"' in compile_call
-    sign = fake.named("codesign", "--force")[0]
+    sign = fake.named("codesign", "--force")[-1]  # the bundle: the helper is signed first
     assert sign[sign.index("-s") + 1] == DEVELOPER_ID
     assert "--options" in sign and "--timestamp" in sign
     assert (built.app / "Contents/Info.plist").exists()
     assert [p.name for p in (tmp_path / "Applications").iterdir()] == ["OpLocalDaemon.app"]
+
+
+def test_the_enclave_helper_is_built_into_the_bundle_and_signed_before_the_launcher(tmp_path, clang_present):
+    fake = FakeRun()
+
+    built = build(tmp_path, fake)
+
+    helper = built.app / "Contents/Helpers/enclave-helper"
+    assert built.helper == helper and helper.read_bytes() == b"helper"
+    (swift,) = fake.named("swiftc")
+    assert str(runner.HELPER_SOURCE) in swift
+    helper_sign, bundle_sign = fake.named("codesign", "--force")
+    # Same identity as the launcher, its own identifier, hardened runtime.
+    assert helper_sign[helper_sign.index("-s") + 1] == DEVELOPER_ID
+    assert helper_sign[helper_sign.index("--identifier") + 1] == runner.HELPER_ID
+    assert "--options" in helper_sign and "--timestamp" in helper_sign
+    assert "--identifier" not in bundle_sign
+    # The launcher bakes the helper's hash in, so it is compiled only once that hash is known:
+    # swiftc, sign the helper, read its CDHash, and only then clang.
+    names = [(Path(c[0]).name, "-dvvv" in c) for c in fake.calls]
+    order = [names.index(step) for step in (("swiftc", False), ("codesign", False), ("codesign", True), ("clang", False))]
+    assert order == sorted(order)
+
+
+def test_the_launcher_bakes_in_the_directories_and_the_helper(tmp_path, clang_present):
+    fake = FakeRun()
+
+    built = build(tmp_path, fake)
+
+    assert defines(fake) == {
+        "OP_LOCAL_PYTHON": PYTHON,
+        "OP_LOCAL_RUNTIME_DIR": str(tmp_path / "run"),
+        "OP_LOCAL_STATE_DIR": str(tmp_path / "state"),
+        # The path the helper will have once the bundle is in place, not the work directory's.
+        "OP_LOCAL_ENCLAVE_HELPER": str(built.app / "Contents/Helpers/enclave-helper"),
+        "OP_LOCAL_ENCLAVE_CDHASH": HELPER_CDHASH,
+    }
+
+
+def test_without_swiftc_the_launcher_is_built_with_an_empty_helper(tmp_path, clang_present, monkeypatch):
+    monkeypatch.setattr(runner, "_find_swiftc", lambda: None)
+    fake = FakeRun()
+
+    built = build(tmp_path, fake)
+
+    assert built.helper is None
+    assert fake.named("swiftc") == []
+    found = defines(fake)
+    # Empty, not missing: the daemon must not go and build a helper of its own.
+    assert found["OP_LOCAL_ENCLAVE_HELPER"] == ""
+    assert "OP_LOCAL_ENCLAVE_CDHASH" not in found
+
+
+def test_a_failing_swiftc_surfaces_its_stderr_and_installs_nothing(tmp_path, clang_present):
+    with pytest.raises(runner.RunnerError, match="no such module"):
+        build(tmp_path, FakeRun(fail={"swiftc": "no such module 'CryptoKit'"}))
+
+    assert not runner.app_path(tmp_path / "Applications").exists()
+
+
+def test_a_missing_cdhash_is_an_error_not_a_launcher_that_trusts_anything(tmp_path, clang_present):
+    class NoHash(FakeRun):
+        def __call__(self, command, **kwargs):
+            if "-dvvv" in command:
+                return subprocess.CompletedProcess(command, 0, "", "Identifier=x\n")
+            return super().__call__(command, **kwargs)
+
+    with pytest.raises(runner.RunnerError, match="CDHash"):
+        build(tmp_path, NoHash())
+
+    assert not runner.app_path(tmp_path / "Applications").exists()
+
+
+def test_the_helper_is_signed_ad_hoc_with_the_runtime_when_there_is_no_certificate(tmp_path, clang_present):
+    fake = FakeRun("")
+
+    build(tmp_path, fake)
+
+    helper_sign = fake.named("codesign", "--force")[0]
+    assert helper_sign[helper_sign.index("-s") + 1] == "-"
+    assert helper_sign[helper_sign.index("--options") + 1] == "runtime"
+    assert "--timestamp" not in helper_sign
+
+
+@pytest.mark.parametrize("change", ["runtime_dir", "state_dir", "helper_source"])
+def test_a_change_to_a_baked_value_triggers_a_rebuild(tmp_path, clang_present, monkeypatch, change):
+    build(tmp_path, FakeRun())
+    second = FakeRun()
+    second.signed_with = DEVELOPER_ID
+    kwargs = {}
+    if change == "helper_source":
+        edited = tmp_path / "enclave_helper.swift"
+        edited.write_text(runner.HELPER_SOURCE.read_text() + "\n// edited\n")
+        monkeypatch.setattr(runner, "HELPER_SOURCE", edited)
+    else:
+        kwargs[change] = tmp_path / "elsewhere"
+
+    assert build(tmp_path, second, **kwargs).rebuilt
+
+
+def test_relative_directories_are_refused(tmp_path, clang_present):
+    with pytest.raises(runner.RunnerError, match="absolute"):
+        build(tmp_path, FakeRun(), runtime_dir=Path("relative/run"))
 
 
 def test_an_unchanged_second_build_neither_compiles_nor_signs(tmp_path, clang_present):
@@ -361,7 +530,7 @@ def test_ad_hoc_signing_is_announced_and_has_no_timestamp(tmp_path, clang_presen
     with caplog.at_level("WARNING"):
         built = build(tmp_path, fake)
 
-    sign = fake.named("codesign", "--force")[0]
+    sign = fake.named("codesign", "--force")[-1]  # the bundle: the helper is signed first
     assert sign[sign.index("-s") + 1] == "-"
     assert "--timestamp" not in sign
     # Hardened runtime, or dyld honours DYLD_INSERT_LIBRARIES in the launcher itself.
@@ -401,7 +570,7 @@ def test_external_tools_are_called_by_absolute_path(tmp_path, clang_present):
     build(tmp_path, fake)
 
     for call in fake.calls:
-        if Path(call[0]).name in ("codesign", "security"):
+        if Path(call[0]).name in ("codesign", "security", "swiftc"):
             assert call[0].startswith("/usr/bin/"), call
 
 

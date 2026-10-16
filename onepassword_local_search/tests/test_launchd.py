@@ -61,6 +61,8 @@ class Session:
         self.events: list[str] = []
         self.launchctl: list[list[str]] = []
         self.built_for: list[str] = []
+        self.build_kwargs: list[dict] = []
+        self.with_helper = True
         self.build_error: runner.RunnerError | None = None
         self.identity = runner.Identity("B" * 40, "Developer ID Application: Jane Doe (A48FV2X6HA)")
 
@@ -75,13 +77,17 @@ def session(tmp_path, monkeypatch) -> Session:
     monkeypatch.setenv("OP_LOCAL_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setenv("OP_LOCAL_STATE_DIR", str(tmp_path / "state"))
 
-    def fake_build(python, **_kwargs):
+    def fake_build(python, **kwargs):
         state.events.append("build")
         state.built_for.append(python)
+        state.build_kwargs.append(kwargs)
         if state.build_error:
             raise state.build_error
         app = runner.app_path()
-        return runner.BuiltRunner(app, app / "Contents/MacOS" / runner.APP_NAME, state.identity, rebuilt=True)
+        helper = runner.helper_path(app) if state.with_helper else None
+        return runner.BuiltRunner(
+            app, app / "Contents/MacOS" / runner.APP_NAME, state.identity, rebuilt=True, helper=helper
+        )
 
     def fake_run(command, **_kwargs):
         state.launchctl.append(list(command))
@@ -142,6 +148,32 @@ def test_an_ad_hoc_launcher_is_flagged_to_the_user(session):
     launchd.install(notify=messages.append)
 
     assert any("ad hoc" in m and runner.ENV_IDENTITY in m for m in messages)
+
+
+def test_the_directories_in_the_plist_are_the_ones_baked_into_the_launcher(session, tmp_path):
+    launchd.install()
+
+    (kwargs,) = session.build_kwargs
+    environment = installed_plist()["EnvironmentVariables"]
+    assert str(kwargs["runtime_dir"]) == environment["OP_LOCAL_RUNTIME_DIR"] == str(tmp_path / "run")
+    assert str(kwargs["state_dir"]) == environment["OP_LOCAL_STATE_DIR"] == str(tmp_path / "state")
+
+
+def test_an_install_without_a_secure_enclave_helper_says_so(session):
+    session.with_helper = False
+    messages: list[str] = []
+
+    launchd.install(notify=messages.append)
+
+    assert any("no swiftc" in m and "restart" in m for m in messages)
+
+
+def test_an_install_with_the_helper_does_not_warn_about_it(session):
+    messages: list[str] = []
+
+    launchd.install(notify=messages.append)
+
+    assert not any("no swiftc" in m for m in messages)
 
 
 def test_a_rebuilt_launcher_reminds_the_full_disk_access_grant(session):

@@ -110,11 +110,22 @@ def install(
     built = None
     if use_runner:
         try:
-            built = launcher.build_runner(executable or sys.executable)
+            # The directories are baked into the launcher: the ones the plist names below.
+            built = launcher.build_runner(
+                executable or sys.executable,
+                runtime_dir=paths.runtime_dir(),
+                state_dir=paths.state_dir(),
+            )
         except launcher.RunnerError as error:
             raise InstallError(f"cannot build the signed launcher: {error}") from error
         state = "rebuilt" if built.rebuilt else "unchanged"
         notify(f"launcher: {built.app} ({state}, signed with {built.identity.name})")
+        if built.helper is None:
+            notify(
+                "WARNING: no swiftc, so no Secure Enclave helper: the unlock keys will not "
+                "survive a restart. Install the Command Line Tools (xcode-select --install) "
+                "and install again."
+            )
         if built.rebuilt:
             # The daemon reads another application's Group Container; launchd-started,
             # it needs this grant, and nothing can request it on the user's behalf.

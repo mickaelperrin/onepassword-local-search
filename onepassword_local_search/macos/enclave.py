@@ -15,9 +15,25 @@ user can refuse, the same exposure the daemon's own re-authorisation already has
 or removing a fingerprint invalidates the key; the daemon then asks for the password
 and seals again.
 
-The helper is compiled on first use from `enclave_helper.swift` and recompiled when that
-source changes. Without `swiftc`, or without a Secure Enclave, nothing is sealed and the
-daemon behaves as it did before: `NoEnclave`.
+Where the helper comes from depends on how the daemon was started.
+
+Started by the signed launcher (`macos/runner.py`), it runs a helper that was built and
+signed at `daemon install` and sits inside the signed bundle. The launcher tells the daemon
+its path and its code-directory hash (`OP_LOCAL_ENCLAVE_HELPER`, `OP_LOCAL_ENCLAVE_CDHASH`,
+baked into the launcher, not taken from the environment it was given). The daemon checks
+that hash before it runs the helper, and never builds one itself: the helper receives the
+unlock keys in clear, and the daemon may hold Full Disk Access, so a helper that anyone of
+the user's processes could have replaced would be a way to both. An empty value means
+"there is no helper": nothing is sealed.
+
+Started any other way (a terminal, `--no-runner`), there is no signed bundle and no extra
+access to protect: the helper is compiled on first use from `enclave_helper.swift` into the
+runtime directory and recompiled when that source changes. Without `swiftc`, or without a
+Secure Enclave, nothing is sealed and the daemon behaves as it did before: `NoEnclave`.
+
+What the check does not close: between it and the helper starting, a process of the same user
+could still swap the file. It is re-checked whenever the file's inode, size or times change
+(ctime cannot be set from user space), which narrows that to the instant between the two.
 """
 
 from __future__ import annotations
@@ -27,10 +43,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from onepassword_local_search.lib.private_files import UnsafePath, read_private, refuse_link, write_private
@@ -63,21 +82,103 @@ class NoEnclave:
         return None
 
 
+ENV_HELPER = "OP_LOCAL_ENCLAVE_HELPER"
+ENV_CDHASH = "OP_LOCAL_ENCLAVE_CDHASH"
+CODESIGN = "/usr/bin/codesign"
+_CDHASH = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class EmbeddedHelper:
+    """The helper the signed launcher shipped, and the hash it must have. `path` None: none."""
+
+    path: Path | None
+    cdhash: str = ""
+
+
+def embedded_from_environment(environ: Mapping[str, str] = os.environ) -> EmbeddedHelper | None:
+    """None when the daemon was not started by the launcher (the variable is absent)."""
+    if ENV_HELPER not in environ:
+        return None
+    value = environ[ENV_HELPER]
+    if not value:
+        return EmbeddedHelper(None)
+    return EmbeddedHelper(Path(value), environ.get(ENV_CDHASH, ""))
+
+
+def verify_cdhash(path: Path, cdhash: str) -> bool:
+    """Is the code at `path` the one with this code-directory hash? Asks the system, with a
+    fixed tool and a fixed environment, never anything the daemon was handed."""
+    if not _CDHASH.fullmatch(cdhash):
+        return False
+    try:
+        result = subprocess.run(
+            [CODESIGN, "--verify", "--strict", "-R", f'=cdhash H"{cdhash}"', str(path)],
+            capture_output=True, timeout=30, check=False, env={"PATH": "/usr/bin:/bin"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+_FROM_ENVIRONMENT = object()
+
+
 class Enclave:
-    def __init__(self, state_dir: Path, runtime_dir: Path) -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        runtime_dir: Path,
+        *,
+        embedded: EmbeddedHelper | None | object = _FROM_ENVIRONMENT,
+        verify: Callable[[Path, str], bool] = verify_cdhash,
+    ) -> None:
         self.key_path = state_dir / "enclave-key.blob"
         self.sealed_path = state_dir / "sealed-keys.json"
         self.helper = runtime_dir / "enclave-helper"
         self._stamp = runtime_dir / "enclave-helper.sha256"
         self._lock = threading.Lock()
+        self._embedded = embedded_from_environment() if embedded is _FROM_ENVIRONMENT else embedded
+        self._verify = verify
+        #: What the embedded helper looked like when it last passed (or failed) the check.
+        self._verified: tuple | None = None
+        self._refused: tuple | None = None
 
     # -- the helper ----------------------------------------------------------
 
     def available(self) -> bool:
         return self._ensure_helper() is not None
 
+    def _embedded_helper(self) -> Path | None:
+        embedded = self._embedded
+        if embedded.path is None:
+            return None
+        try:
+            info = os.stat(embedded.path)
+        except OSError as exc:
+            log.warning("the Secure Enclave helper %s is not there: %s", embedded.path, exc)
+            return None
+        # ctime cannot be set from user space: any change to the file moves it.
+        state = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if state == self._verified:
+            return embedded.path
+        if state == self._refused:
+            return None
+        if self._verify(embedded.path, embedded.cdhash):
+            self._verified, self._refused = state, None
+            return embedded.path
+        self._verified, self._refused = None, state
+        log.warning(
+            "refusing the Secure Enclave helper %s: it is not the code this daemon was built "
+            "with (CDHash mismatch). Nothing will be sealed; reinstall with `op-local daemon install`.",
+            embedded.path,
+        )
+        return None
+
     def _ensure_helper(self) -> Path | None:
         with self._lock:
+            if self._embedded is not None:
+                return self._embedded_helper()
             digest = hashlib.sha256(HELPER_SOURCE.read_bytes()).hexdigest()
             try:
                 if self.helper.exists() and self._stamp.read_text().strip() == digest:

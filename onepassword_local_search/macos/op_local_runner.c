@@ -49,14 +49,39 @@
  * `launchctl setenv`, `open --env` and the agent plist all let any process of the
  * user set variables here. Only these names are passed on; PYTHON* and DYLD_* never
  * are, and Python also runs with -I (isolated mode). PATH is fixed, not inherited:
- * the daemon looks compilers up on it (enclave.py) and would run the first match. */
+ * the daemon looks compilers up on it (enclave.py) and would run the first match.
+ *
+ * What chooses where the daemon keeps its files, and which program it hands the
+ * unlock keys to, is not passed on from the environment at all: it is baked in at
+ * compile time (`baked_env`) like the interpreter. Otherwise `open -n --env
+ * OP_LOCAL_RUNTIME_DIR=... OpLocalDaemon.app` would start a second daemon, with this
+ * app's access, on directories the caller picked. */
 static const char *const passed_env[] = {
     "HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
-    "OP_LOCAL_RUNTIME_DIR", "OP_LOCAL_STATE_DIR", "OP_LOCAL_SOCKET",
     "OP_LOCAL_IDLE_TTL", "OP_LOCAL_HARD_TTL", "OP_LOCAL_LOG_LEVEL",
 };
 #define PASSED_ENV_COUNT (sizeof passed_env / sizeof passed_env[0])
 static const char fixed_path[] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+
+/* `NAME=value` strings from -DOP_LOCAL_*="..." . A name left undefined is simply not
+ * set, and the daemon uses its default. An empty OP_LOCAL_ENCLAVE_HELPER means "no
+ * helper": the daemon must not build one of its own. */
+static char *const baked_env[] = {
+#ifdef OP_LOCAL_RUNTIME_DIR
+    "OP_LOCAL_RUNTIME_DIR=" OP_LOCAL_RUNTIME_DIR,
+#endif
+#ifdef OP_LOCAL_STATE_DIR
+    "OP_LOCAL_STATE_DIR=" OP_LOCAL_STATE_DIR,
+#endif
+#ifdef OP_LOCAL_ENCLAVE_HELPER
+    "OP_LOCAL_ENCLAVE_HELPER=" OP_LOCAL_ENCLAVE_HELPER,
+#endif
+#ifdef OP_LOCAL_ENCLAVE_CDHASH
+    "OP_LOCAL_ENCLAVE_CDHASH=" OP_LOCAL_ENCLAVE_CDHASH,
+#endif
+    NULL,
+};
+#define BAKED_ENV_COUNT (sizeof baked_env / sizeof baked_env[0])
 
 static volatile sig_atomic_t child_pid = 0;
 
@@ -64,9 +89,11 @@ static volatile sig_atomic_t child_pid = 0;
  * right before exec: the strings are leaked on purpose, exec replaces the image. */
 static char **child_environment(void)
 {
-    static char *envp[PASSED_ENV_COUNT + 2];
+    static char *envp[PASSED_ENV_COUNT + BAKED_ENV_COUNT + 2];
     size_t used = 0;
     envp[used++] = (char *)fixed_path;
+    for (size_t i = 0; baked_env[i] != NULL; i++)
+        envp[used++] = baked_env[i];
     for (size_t i = 0; i < PASSED_ENV_COUNT; i++) {
         const char *value = getenv(passed_env[i]);
         if (value == NULL)

@@ -107,8 +107,12 @@ accounts reopen -- no master password, no ⌘U.
 This needs no provisioning profile. The keychain does -- a biometric item requires
 `keychain-access-groups` -- but the enclave is reached through CryptoKit, and what
 it hands back is an opaque blob the daemon stores itself, next to the ciphertext.
-A small Swift helper is compiled for it on first use; without `swiftc` nothing is
-sealed and a restart costs the passwords, as before.
+A small Swift helper does the sealing. Run at login through the signed launcher
+(see *Running at login*), it is built once by `daemon install`, signed with the same
+certificate and kept inside `OpLocalDaemon.app`; the daemon checks its code-directory hash
+before every use and refuses it if it changed. Started any other way, it is compiled on
+first use into `~/.op-local`. Without `swiftc` nothing is sealed and a restart costs the
+passwords, as before.
 
 Three rules keep this from being weaker than what it replaces:
 
@@ -190,17 +194,23 @@ signed with a real certificate keeps the grant across rebuilds.
   `OP_LOCAL_SIGN_IDENTITY` (a name, a unique fragment of one, or a SHA-1; `-` forces ad
   hoc). With no certificate it falls back to ad hoc and says so: the Full Disk Access
   grant then has to be renewed after every rebuild.
-- **Needs** the Command Line Tools (`xcode-select --install`) for `clang`.
+- **Needs** the Command Line Tools (`xcode-select --install`) for `clang` and `swiftc`.
 - **What it runs**: only `<this venv's python> -I -m onepassword_local_search daemon run`,
   fixed when it is compiled, with no arguments accepted. The environment is filtered too:
-  only `HOME`, `TMPDIR`, `USER`, `LOGNAME`, the locale variables and the `OP_LOCAL_*`
-  settings reach the daemon, `PATH` is fixed to the system directories, and Python runs
-  isolated (`-I`, no `PYTHON*` variable honoured). A launcher holding Full Disk Access
-  that ran whatever it was handed would lend that access to any process of yours. Recreate
-  the venv elsewhere and the next `daemon install` rebuilds it.
+  only `HOME`, `TMPDIR`, `USER`, `LOGNAME`, the locale variables and the idle/hard TTL and
+  log-level settings reach the daemon, `PATH` is fixed to the system directories, and
+  Python runs isolated (`-I`, no `PYTHON*` variable honoured). Where the daemon keeps its
+  files (`~/.op-local`, `~/Library/Application Support/op-local`, or whatever
+  `OP_LOCAL_RUNTIME_DIR` / `OP_LOCAL_STATE_DIR` named when you ran `daemon install`) and
+  which Secure Enclave helper it hands the unlock keys to are baked in too: setting those
+  variables afterwards, through `launchctl setenv`, `open --env` or the plist, changes
+  nothing. A launcher holding Full Disk Access that ran whatever it was handed would lend
+  that access to any process of yours. Recreate the venv, or move a directory, and the next
+  `daemon install` rebuilds it.
 - **What it does not protect**: the interpreter and the code it imports stay writable by
   you (an editable install), so editing them runs the edit with Full Disk Access at the
-  next start. Grant it knowingly.
+  next start. Grant it knowingly. Nor does anything stop a process of yours from swapping
+  a file between the moment it is checked and the moment it runs.
 - **Stopping**: SIGTERM, SIGINT and SIGHUP reach the daemon (SIGHUP as SIGTERM), so a
   `launchctl bootout` still ends with `stopped, keys discarded` in the log.
 - **Background item**: macOS lists the agent under *System Settings > General > Login
