@@ -7,6 +7,7 @@ command, so nothing is compiled or signed and no keychain is read.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -224,10 +225,23 @@ class FakeRun:
             self.signed_with = command[command.index("-s") + 1]
         if name == "codesign" and "-dvv" in command:
             return subprocess.CompletedProcess(command, 0, "", self._describe())
-        if name == "codesign" and "--verify" in command and self.failing_verifications > 0:
-            self.failing_verifications -= 1
-            return subprocess.CompletedProcess(command, 1, "", "invalid signature")
+        if name == "codesign" and "--verify" in command:
+            if self.failing_verifications > 0:
+                self.failing_verifications -= 1
+                return subprocess.CompletedProcess(command, 1, "", "invalid signature")
+            if "-R" in command and not self._satisfies(command[command.index("-R") + 1]):
+                return subprocess.CompletedProcess(command, 3, "", "failed to satisfy specified code requirement")
         return subprocess.CompletedProcess(command, 0, "", "")
+
+    def _satisfies(self, requirement: str) -> bool:
+        """The two clauses `designated_requirement` writes: identifier, and the leaf certificate."""
+        identifier = self.reported_identifier or runner.BUNDLE_ID
+        if f'identifier "{identifier}"' not in requirement:
+            return False
+        if 'certificate leaf = H"' in requirement:
+            wanted = requirement.split('certificate leaf = H"')[1].split('"')[0]
+            return (self.signed_with or "").upper() == wanted.upper()
+        return True
 
     def _describe(self) -> str:
         identifier = self.reported_identifier or runner.BUNDLE_ID
@@ -308,6 +322,7 @@ def test_first_build_compiles_signs_and_lays_out_the_bundle(tmp_path, clang_pres
 def test_an_unchanged_second_build_neither_compiles_nor_signs(tmp_path, clang_present):
     build(tmp_path, FakeRun())
     second = FakeRun()
+    second.signed_with = DEVELOPER_ID  # what the bundle already on disk was signed with
 
     built = build(tmp_path, second)
 
@@ -416,6 +431,86 @@ def test_clang_is_the_system_shim_whatever_the_path(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin")
 
     assert runner._find_clang(FakeRun()) == "/usr/bin/clang"
+
+
+def test_a_bundle_resigned_by_another_certificate_is_not_taken_for_ours(tmp_path, clang_present):
+    build(tmp_path, FakeRun())
+    second = FakeRun()
+    # Same stamp, same identifier, internally valid -- but signed by a different certificate.
+    second.signed_with = DEVELOPMENT
+
+    built = build(tmp_path, second)
+
+    assert built.rebuilt
+    assert second.named("clang")
+    assert second.signed_with == DEVELOPER_ID
+
+
+def test_the_requirement_pins_the_certificate_not_its_name():
+    identity = runner.Identity(DEVELOPER_ID, "Developer ID Application: Jane Doe (A48FV2X6HA)")
+
+    requirement = runner.designated_requirement(identity)
+
+    assert requirement == f'identifier "{runner.BUNDLE_ID}" and certificate leaf = H"{DEVELOPER_ID}"'
+    assert "Jane Doe" not in requirement
+
+
+def test_an_ad_hoc_requirement_has_no_certificate_clause():
+    assert runner.designated_requirement(runner.Identity(runner.AD_HOC, "ad hoc")) == f'identifier "{runner.BUNDLE_ID}"'
+
+
+def test_an_ad_hoc_stamp_does_not_accept_a_bundle_really_signed(tmp_path, clang_present):
+    environ = {runner.ENV_IDENTITY: "-"}
+    build(tmp_path, FakeRun(), environ=environ)
+    second = FakeRun()
+    second.signed_with = DEVELOPER_ID  # someone re-signed the bundle for real
+
+    built = build(tmp_path, second, environ=environ)
+
+    assert built.rebuilt
+
+
+def test_a_double_rename_failure_keeps_the_previous_bundle(tmp_path, clang_present, monkeypatch):
+    first = build(tmp_path, FakeRun())
+    old_stamp = (first.app / "Contents/Resources/build-stamp.json").read_text()
+    real_rename = os.rename
+    calls = {"n": 0}
+
+    def flaky(source, destination):
+        calls["n"] += 1
+        # 1: app -> previous succeeds; 2: building -> app fails; 3: previous -> app fails too.
+        if calls["n"] in (2, 3):
+            raise OSError("disk says no")
+        return real_rename(source, destination)
+
+    monkeypatch.setattr(runner.os, "rename", flaky)
+
+    with pytest.raises(runner.RunnerError, match="previous one is kept at") as raised:
+        build(tmp_path, FakeRun(), python="/other/bin/python")
+
+    kept = Path(str(raised.value).rsplit("kept at ", 1)[1])
+    assert (kept / "Contents/Resources/build-stamp.json").read_text() == old_stamp
+
+
+def test_a_single_rename_failure_puts_the_previous_bundle_back(tmp_path, clang_present, monkeypatch):
+    first = build(tmp_path, FakeRun())
+    old_stamp = (first.app / "Contents/Resources/build-stamp.json").read_text()
+    real_rename = os.rename
+    calls = {"n": 0}
+
+    def flaky(source, destination):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk says no")
+        return real_rename(source, destination)
+
+    monkeypatch.setattr(runner.os, "rename", flaky)
+
+    with pytest.raises(runner.RunnerError, match="cannot build"):
+        build(tmp_path, FakeRun(), python="/other/bin/python")
+
+    assert (first.app / "Contents/Resources/build-stamp.json").read_text() == old_stamp
+    assert [p.name for p in (tmp_path / "Applications").iterdir()] == ["OpLocalDaemon.app"]
 
 
 def test_a_bundle_signed_as_something_else_is_not_installed(tmp_path, clang_present):

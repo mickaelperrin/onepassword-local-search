@@ -45,7 +45,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,7 +181,34 @@ def build_stamp(python: str, identity: Identity) -> dict[str, str]:
     }
 
 
-def needs_rebuild(app: Path, stamp: dict[str, str], run: Run = subprocess.run) -> bool:
+def designated_requirement(identity: Identity) -> str:
+    """What a bundle must satisfy to count as ours: the identifier, and for a real identity
+    the very certificate chosen. The SHA-1 `security find-identity` prints is the leaf
+    certificate's fingerprint, so this pins the certificate, not a name that two of them can
+    share. Ad hoc has no certificate to pin."""
+    requirement = f'identifier "{BUNDLE_ID}"'
+    if identity.ad_hoc:
+        return requirement
+    return f'{requirement} and certificate leaf = H"{identity.sha1}"'
+
+
+def signed_as(run: Run, bundle: Path, identity: Identity) -> bool:
+    """True when `bundle` verifies and satisfies `designated_requirement(identity)`.
+
+    A plain `codesign --verify` accepts a bundle re-signed by anyone, ad hoc included, as long as
+    it is internally consistent; that is what the requirement is for. An ad-hoc identity has no
+    certificate to test, so the signature kind is read instead.
+    """
+    check = [CODESIGN, "--verify", "--strict", "-R", "=" + designated_requirement(identity), str(bundle)]
+    if _run(run, check, check=False).returncode != 0:
+        return False
+    if identity.ad_hoc:
+        details = _run(run, [CODESIGN, "-dvv", str(bundle)], check=False).stderr or ""
+        return "Signature=adhoc" in details.splitlines()
+    return True
+
+
+def needs_rebuild(app: Path, stamp: dict[str, str], identity: Identity, run: Run = subprocess.run) -> bool:
     try:
         if json.loads(_stamp_file(app).read_text()) != stamp:
             return True
@@ -190,7 +216,7 @@ def needs_rebuild(app: Path, stamp: dict[str, str], run: Run = subprocess.run) -
         return True
     if not (app / "Contents/MacOS" / APP_NAME).exists():
         return True
-    return _run(run, [CODESIGN, "--verify", "--strict", str(app)], check=False).returncode != 0
+    return not signed_as(run, app, identity)
 
 
 def build_runner(
@@ -208,7 +234,7 @@ def build_runner(
     binary = app / "Contents/MacOS" / APP_NAME
     identity = choose_identity(run, environ)
     stamp = build_stamp(python, identity)
-    if not needs_rebuild(app, stamp, run):
+    if not needs_rebuild(app, stamp, identity, run):
         return BuiltRunner(app, binary, identity, rebuilt=False)
 
     clang = _find_clang(run)
@@ -228,6 +254,7 @@ def build_runner(
     workdir = Path(tempfile.mkdtemp(prefix=f".{APP_NAME}.", dir=app.parent))
     building = workdir / app.name
     previous = workdir / "previous.app"
+    keep_workdir = False
     try:
         (building / "Contents/MacOS").mkdir(parents=True)
         (building / "Contents/Resources").mkdir()
@@ -247,37 +274,31 @@ def build_runner(
                     "-s", identity.sha1, str(building)]
         _run(run, sign)
         _run(run, [CODESIGN, "--verify", "--strict", str(building)])
-        _check_signed_as(run, building, identity)
+        if not signed_as(run, building, identity):
+            raise RunnerError(f"{building} is not signed as {BUNDLE_ID} by {identity.name}")
 
         if app.exists():
             os.rename(app, previous)
         try:
             os.rename(building, app)
-        except OSError:
+        except OSError as exc:
             if previous.exists():
-                os.rename(previous, app)
+                try:
+                    os.rename(previous, app)
+                except OSError as restore_error:
+                    # The working bundle is the one thing not to lose: leave it where it is.
+                    keep_workdir = True
+                    raise RunnerError(
+                        f"could not install the new launcher ({exc}) nor put the previous one back "
+                        f"({restore_error}); the previous one is kept at {previous}"
+                    ) from restore_error
             raise
     except OSError as exc:
         raise RunnerError(f"cannot build {app}: {exc}") from exc
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        if not keep_workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
     return BuiltRunner(app, binary, identity, rebuilt=True)
-
-
-def _check_signed_as(run: Run, bundle: Path, identity: Identity) -> None:
-    """What was signed is what was meant to be: right identifier, right certificate."""
-    details = _run(run, [CODESIGN, "-dvv", str(bundle)]).stderr or ""
-    lines = details.splitlines()
-    if f"Identifier={BUNDLE_ID}" not in lines:
-        raise RunnerError(f"{bundle} is not signed as {BUNDLE_ID}")
-    if identity.ad_hoc:
-        if "Signature=adhoc" not in lines:
-            raise RunnerError(f"{bundle} was expected to be signed ad hoc")
-        return
-    authorities = [line.removeprefix("Authority=") for line in lines if line.startswith("Authority=")]
-    # Names with accents may come back composed from one tool and decomposed from another.
-    if not authorities or unicodedata.normalize("NFC", authorities[0]) != unicodedata.normalize("NFC", identity.name):
-        raise RunnerError(f"{bundle} is not signed by {identity.name}")
 
 
 def remove_runner(apps_dir: Path | None = None) -> bool:
