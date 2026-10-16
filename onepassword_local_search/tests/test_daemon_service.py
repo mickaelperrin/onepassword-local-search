@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import socket
 import tempfile
 import threading
 from pathlib import Path
@@ -226,6 +227,45 @@ class TestQuotaAndAudit:
         assert service.audit.tail() == []
 
 
+def wait_until_listening(socket_path: Path, attempts: int = 250, pause: float = 0.02) -> bool:
+    """Wait for a server to accept connections, not merely for its socket file to exist.
+
+    `bind` creates the file; `listen` comes after. A client arriving between the two is
+    refused (ECONNREFUSED), which made the fixture below fail now and then.
+    """
+    for _ in range(attempts):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.connect(str(socket_path))
+            return True
+        except OSError:
+            threading.Event().wait(pause)
+        finally:
+            probe.close()
+    return False
+
+
+class TestWaitUntilListening:
+    def test_a_bound_socket_that_does_not_listen_yet_is_not_ready(self, tmp_path):
+        short_dir = Path(tempfile.mkdtemp(prefix="opl-", dir="/tmp"))
+        path = short_dir / "d.sock"
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            server.bind(str(path))
+
+            assert path.exists()  # what the old wait took for "ready"
+            assert not wait_until_listening(path, attempts=3, pause=0.001)
+
+            server.listen()
+            assert wait_until_listening(path, attempts=3, pause=0.001)
+        finally:
+            server.close()
+            shutil.rmtree(short_dir, ignore_errors=True)
+
+    def test_a_missing_socket_is_not_ready(self, tmp_path):
+        assert not wait_until_listening(tmp_path / "nope.sock", attempts=2, pause=0.001)
+
+
 class TestOverSocket:
     """The same service, reached the way Raycast will reach it."""
 
@@ -252,10 +292,7 @@ class TestOverSocket:
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         ready.wait(timeout=5)
-        for _ in range(100):
-            if socket_path.exists():
-                break
-            threading.Event().wait(0.02)
+        assert wait_until_listening(socket_path), "the server never started listening"
 
         yield socket_path, token, service
 
