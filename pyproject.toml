@@ -49,9 +49,10 @@ Homepage = "https://github.com/mickaelperrin/onepassword-local-search"
 packages = { find = { include = ["onepassword_local_search*"] } }
 
 [tool.setuptools.package-data]
-# The Secure Enclave helper is compiled from source on first use, so the source has
-# to ship: without it a non-editable install would never survive a restart.
-"onepassword_local_search.macos" = ["*.swift"]
+# The Secure Enclave helper and the signed launcher are compiled from source on first
+# use, so the sources have to ship: without them a non-editable install would never
+# survive a restart.
+"onepassword_local_search.macos" = ["*.swift", "*.c"]
 
 [tool.setuptools.dynamic]
 version = { attr = "onepassword_local_search.__version__.__version__" }
