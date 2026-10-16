@@ -20,6 +20,12 @@ Unlike the enclave helper, a bundle is a directory the running agent may be exec
 from, so it is assembled in a private temporary directory next to its final place,
 checked, then swapped in by renaming; a failed build leaves the bundle in place untouched.
 
+What building cannot close: between the compiler writing the binary and `codesign` reading
+it, a process of the same user could swap the file, and the swapped file would be signed.
+Nothing in this module can stop that (hashing the file first would leave the same window
+open). The control that matters sits outside it: who may use the signing key without a
+prompt, which is the keychain's ACL on that key.
+
 Signing identity: `OP_LOCAL_SIGN_IDENTITY` (a name or a SHA-1) if set, otherwise the first
 codesigning certificate in the keychain among Developer ID Application, Apple Development
 and Apple Distribution, otherwise ad hoc. An ad-hoc launcher's fingerprint changes on every
@@ -66,6 +72,12 @@ SECURITY = "/usr/bin/security"
 #: The Command Line Tools shim, not the toolchain binary `xcrun --find clang` returns:
 #: called directly, that one has no SDK and cannot find <errno.h>.
 CLANG = "/usr/bin/clang"
+#: What the build tools get to see of the shell that ran `daemon install`. The `/usr/bin`
+#: shims honour DEVELOPER_DIR, TOOLCHAINS and SDKROOT, clang honours CCC_OVERRIDE_OPTIONS,
+#: CPATH and C_INCLUDE_PATH: any of them can make the binary that is then signed with the
+#: user's identity something other than the source in this repository.
+TOOL_ENV_KEEP = ("HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE")
+TOOL_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 _IDENTITY_LINE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$')
 
@@ -129,7 +141,7 @@ def _list_identities(run: Run) -> list[Identity]:
     try:
         result = run(
             [SECURITY, "find-identity", "-v", "-p", "codesigning"],
-            capture_output=True, text=True, timeout=60, check=False,
+            capture_output=True, text=True, timeout=60, check=False, env=tool_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -227,7 +239,9 @@ def build_runner(
             str(RUNNER_SOURCE), "-o", str(building / "Contents/MacOS" / APP_NAME),
         ])
         if identity.ad_hoc:
-            sign = [CODESIGN, "--force", "-s", AD_HOC, str(building)]
+            # Hardened runtime here too: without it dyld honours DYLD_INSERT_LIBRARIES in
+            # the launcher itself, the process that carries the grant.
+            sign = [CODESIGN, "--force", "--options", "runtime", "-s", AD_HOC, str(building)]
         else:
             sign = [CODESIGN, "--force", "--options", "runtime", "--timestamp",
                     "-s", identity.sha1, str(building)]
@@ -287,9 +301,18 @@ def _c_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def tool_environment() -> dict[str, str]:
+    environment = {name: os.environ[name] for name in TOOL_ENV_KEEP if name in os.environ}
+    environment["PATH"] = TOOL_PATH
+    return environment
+
+
 def _run(run: Run, command: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
     try:
-        result = run(command, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S, check=False)
+        result = run(
+            command, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S, check=False,
+            env=tool_environment(),
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RunnerError(f"{command[0]} could not run: {exc}") from exc
     if check and result.returncode != 0:

@@ -207,9 +207,11 @@ class FakeRun:
         self.reported_identifier: str | None = None
         self.signed_with: str | None = None
         self.calls: list[list[str]] = []
+        self.environments: list[dict[str, str] | None] = []
 
-    def __call__(self, command, **_kwargs):
+    def __call__(self, command, **kwargs):
         self.calls.append(list(command))
+        self.environments.append(kwargs.get("env"))
         name = Path(command[0]).name
         signing = name == "codesign" and "--force" in command
         if name in self.fail and (name != "codesign" or signing):
@@ -347,6 +349,8 @@ def test_ad_hoc_signing_is_announced_and_has_no_timestamp(tmp_path, clang_presen
     sign = fake.named("codesign", "--force")[0]
     assert sign[sign.index("-s") + 1] == "-"
     assert "--timestamp" not in sign
+    # Hardened runtime, or dyld honours DYLD_INSERT_LIBRARIES in the launcher itself.
+    assert sign[sign.index("--options") + 1] == "runtime"
     assert built.identity.ad_hoc
     assert "Full Disk Access grant will not survive" in caplog.text
 
@@ -384,6 +388,26 @@ def test_external_tools_are_called_by_absolute_path(tmp_path, clang_present):
     for call in fake.calls:
         if Path(call[0]).name in ("codesign", "security"):
             assert call[0].startswith("/usr/bin/"), call
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["DEVELOPER_DIR", "TOOLCHAINS", "SDKROOT", "CCC_OVERRIDE_OPTIONS", "CPATH", "C_INCLUDE_PATH", "xcrun_db"],
+)
+def test_the_build_tools_do_not_see_the_shells_toolchain_variables(tmp_path, clang_present, monkeypatch, name):
+    monkeypatch.setenv(name, "/evil")
+    monkeypatch.setenv("PATH", "/evil/bin:/usr/bin")
+    monkeypatch.setenv("HOME", "/home/me")
+    fake = FakeRun()
+
+    build(tmp_path, fake)
+
+    assert fake.environments, "no tool was run"
+    for command, environment in zip(fake.calls, fake.environments):
+        assert environment is not None, command
+        assert name not in environment, command
+        assert environment["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin", command
+        assert environment["HOME"] == "/home/me", command
 
 
 def test_clang_is_the_system_shim_whatever_the_path(monkeypatch, tmp_path):
