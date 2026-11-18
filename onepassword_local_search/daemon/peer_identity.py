@@ -40,10 +40,18 @@ LOCAL_PEERTOKEN = 0x006  # sys/un.h
 AUDIT_TOKEN_BYTES = 32  # audit_token_t: eight 32-bit words
 PROC_PIDTBSDINFO = 3  # sys/proc_info.h
 
-#: The Node.js runtime Raycast runs its extensions in, as `codesign -d -r-` reports it.
+#: The Node.js runtime Raycast ran its extensions in until autumn 2026, as `codesign -d -r-` reports it.
 OFFICIAL_NODE_REQUIREMENT = (
     'identifier "node" and anchor apple generic and certificate leaf[subject.OU] = "HX7739G8FX"'
 )
+#: The runtime it ships since (seen on 2026-11-18 with node-v26.13.1): Node.js re-signed
+#: by Raycast itself. The pin refused it and the extension fell back to `op`, silently.
+RAYCAST_NODE_REQUIREMENT = (
+    'identifier "com.raycast.node" and anchor apple generic and certificate leaf[subject.OU] = "SY64MV22J9"'
+)
+#: Either runtime: Raycast keeps older ones beside the current one and may switch back.
+#: The parent requirement, Raycast.app, is what keeps a terminal copy of either out.
+RAYCAST_BACKEND_REQUIREMENT = f"({OFFICIAL_NODE_REQUIREMENT}) or ({RAYCAST_NODE_REQUIREMENT})"
 RAYCAST_APP = Path("/Applications/Raycast.app")
 
 #: A verdict is cached per process. The backend is long-lived, so after its first
@@ -84,12 +92,12 @@ class PeerVerdict:
 
 
 def raycast_pin() -> Pin:
-    """Raycast's backend: an official Node.js whose parent is Raycast.app.
+    """Raycast's backend: a Node.js (official, or re-signed by Raycast) whose parent is Raycast.app.
 
     The parent's requirement is read from the installed app rather than written down,
     so it is Raycast's own designated requirement, whatever it says.
     """
-    return Pin(OFFICIAL_NODE_REQUIREMENT, designated_requirement(RAYCAST_APP))
+    return Pin(RAYCAST_BACKEND_REQUIREMENT, designated_requirement(RAYCAST_APP))
 
 
 def designated_requirement(path: Path) -> str:

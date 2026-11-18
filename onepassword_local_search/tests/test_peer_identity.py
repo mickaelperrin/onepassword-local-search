@@ -26,6 +26,7 @@ from onepassword_local_search.daemon.client import DaemonClient, DaemonFailure  
 from onepassword_local_search.daemon.peer_identity import (  # noqa: E402
     OFFICIAL_NODE_REQUIREMENT,
     RAYCAST_APP,
+    RAYCAST_BACKEND_REQUIREMENT,
     PeerVerifier,
     Pin,
     designated_requirement,
@@ -103,8 +104,37 @@ class TestPeerVerifier:
     def test_the_raycast_pin_is_raycast_own_requirement(self):
         pin = raycast_pin()
 
-        assert pin.requirement == OFFICIAL_NODE_REQUIREMENT
+        assert pin.requirement == RAYCAST_BACKEND_REQUIREMENT
         assert "com.raycast.macos" in pin.parent_requirement
+
+
+RAYCAST_RUNTIMES = sorted(
+    (Path.home() / "Library/Application Support/com.raycast.macos/node/runtime").glob("node-*/bin/node")
+)
+
+
+def statically_satisfies(path: Path, requirement_text: str) -> bool:
+    import Security
+    from Foundation import NSURL
+
+    _, static = Security.SecStaticCodeCreateWithPath(NSURL.fileURLWithPath_(str(path)), 0, None)
+    status, compiled = Security.SecRequirementCreateWithString(requirement_text, 0, None)
+    assert status == 0, f"requirement does not compile: {requirement_text}"
+    return static is not None and Security.SecStaticCodeCheckValidity(static, 0, compiled) == 0
+
+
+class TestRaycastBackendRequirement:
+    """Raycast replaced the official Node.js by its own re-signed build on 2026-11: a
+    pin bound to the old signature refused every request and the extension fell back to
+    `op` without a word. Checked against the runtimes actually installed."""
+
+    @pytest.mark.skipif(not RAYCAST_RUNTIMES, reason="no Raycast Node.js runtime installed")
+    @pytest.mark.parametrize("runtime", RAYCAST_RUNTIMES, ids=lambda p: p.parent.parent.name)
+    def test_every_installed_raycast_runtime_is_accepted(self, runtime):
+        assert statically_satisfies(runtime, RAYCAST_BACKEND_REQUIREMENT)
+
+    def test_another_program_is_still_refused(self):
+        assert not statically_satisfies(PYTHON, RAYCAST_BACKEND_REQUIREMENT)
 
 
 FIRST_TOUCH = r"""
