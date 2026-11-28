@@ -135,7 +135,7 @@ class TestReads:
         sample = payload["items"][0]
         assert set(sample) == {
             "id", "title", "additional_information", "category", "favorite",
-            "tags", "urls", "vault", "account_uuid",
+            "tags", "urls", "vault", "account_uuid", "passkey",
         }
         assert set(sample["vault"]) == {"id", "name"}
 
@@ -482,3 +482,25 @@ class TestOpParity:
 
     def test_an_entirely_empty_entry_is_dropped(self):
         assert DaemonService._urls({"URLs": [{}, {"u": "", "l": ""}]}) == []
+
+
+class TestPasskeyPresence:
+    """secrets-decoupling counts the passkeys left in 1Password. `op item get` does not
+    show them; the overview carries their public half (`credentialId`, `rpId`,
+    `userHandle`), the private key stays in the details."""
+
+    def test_an_overview_passkey_is_reported_as_present(self, fixture_db, tmp_path):
+        service = build_service(fixture_db, tmp_path)
+        call(service, Command.UNLOCK)
+        item = Item({"item_uuid": "x", "vault_uuid": "v", "account_uuid": "a"})
+        item.overview = {"title": "t", "passkey": {"credentialId": "c", "rpId": "r", "userHandle": "u"}}
+        listed = service._as_list_item(item, service.session.account_service)
+        assert listed["passkey"] is True
+        assert "credentialId" not in str(listed)
+
+    def test_no_passkey_is_reported_as_absent(self, fixture_db, tmp_path):
+        service = build_service(fixture_db, tmp_path)
+        call(service, Command.UNLOCK)
+        item = Item({"item_uuid": "x", "vault_uuid": "v", "account_uuid": "a"})
+        item.overview = {"title": "t"}
+        assert service._as_list_item(item, service.session.account_service)["passkey"] is False

@@ -692,6 +692,10 @@ class DaemonService:
             "urls": self._urls(overview),
             "vault": {"id": item.vaultId, "name": self._vault_name(item, service)},
             "account_uuid": item.accountUuid,
+            # Presence only, read from the overview: the passkey itself (its private
+            # key) lives in the details, which listing never opens. secrets-decoupling
+            # counts the passkeys left in 1Password with it; `op` does not show them.
+            "passkey": bool(overview.get("passkey")),
         }
 
     def _vault_name(self, item: Item, service: AccountService) -> str:
