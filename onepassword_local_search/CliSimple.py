@@ -7,7 +7,9 @@ from argparse import ArgumentParser, Namespace
 import sys
 sys.excepthook = exception_handler
 
-#: sysexits.h EX_TEMPFAIL: the daemon refused for now, retrying later will work.
+#: sysexits.h EX_TEMPFAIL: the daemon refused on quota (per minute or per
+#: authorisation). It also de-authorised the client: the next read needs a
+#: Touch ID, and for the per-authorisation quota waiting alone does not help.
 EX_TEMPFAIL = 75
 
 

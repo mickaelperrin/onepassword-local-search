@@ -143,9 +143,11 @@ class ClientSession:
         self.secrets_read += 1
         self.recent_reads.append(now)
 
-    # The two readers below run on `status`, which the daemon serves in a worker
-    # thread with no lock around the session. They therefore count over a copy and
-    # never pop: purging stays the job of `spend_secret` alone.
+    # The readers below run on `status`, which the daemon serves in a worker
+    # thread with no lock around the session. They count over a copy and never
+    # pop: purging stays the job of `spend_secret` alone. The copy itself relies
+    # on CPython's GIL making `list(deque)` atomic; a free-threaded build would
+    # need a lock here.
 
     def _window(self, now: float) -> list:
         window_start = now - 60
@@ -278,6 +280,7 @@ class DaemonSession:
         now = self._clock()
         client = self.clients.get(name)
         authorized = client is not None and client.is_authorized(now, self.policy)
+        window = client._window(now) if client else []
         return {
             "state": self.state_for(name).value,
             "has_keys": self.has_keys,
@@ -299,7 +302,8 @@ class DaemonSession:
             ),
             # Reads in the sliding minute, counted across every process of this
             # client: a caller pacing itself on its own count alone cannot see them.
-            "secrets_this_minute": client.reads_in_window(now) if client else 0,
+            # One snapshot for both figures, so they never disagree.
+            "secrets_this_minute": len(window),
             "max_secrets_per_minute": self.policy.quota.max_secrets_per_minute,
-            "minute_frees_in": client.window_frees_in(now) if client else 0,
+            "minute_frees_in": max(0, 60 - (now - window[0])) if window else 0,
         }
