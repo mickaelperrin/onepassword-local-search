@@ -143,6 +143,29 @@ class ClientSession:
         self.secrets_read += 1
         self.recent_reads.append(now)
 
+    # The two readers below run on `status`, which the daemon serves in a worker
+    # thread with no lock around the session. They therefore count over a copy and
+    # never pop: purging stays the job of `spend_secret` alone.
+
+    def _window(self, now: float) -> list:
+        window_start = now - 60
+        return [t for t in list(self.recent_reads) if t >= window_start]
+
+    def reads_in_window(self, now: float) -> int:
+        """Secrets handed out in the sliding minute, whatever process asked."""
+        return len(self._window(now))
+
+    def window_frees_in(self, now: float) -> float:
+        """Seconds until the oldest read of the minute leaves it; 0 when empty.
+
+        Reported as soon as one read is in the window, not only when it is full:
+        a caller keeping a margin needs to know how long that margin lasts.
+        """
+        recent = self._window(now)
+        if not recent:
+            return 0
+        return max(0, 60 - (now - recent[0]))
+
 
 class DaemonSession:
     """Key material, and who is currently allowed to use it."""
@@ -274,4 +297,9 @@ class DaemonSession:
                 if client
                 else self.policy.quota.max_secrets_per_auth
             ),
+            # Reads in the sliding minute, counted across every process of this
+            # client: a caller pacing itself on its own count alone cannot see them.
+            "secrets_this_minute": client.reads_in_window(now) if client else 0,
+            "max_secrets_per_minute": self.policy.quota.max_secrets_per_minute,
+            "minute_frees_in": client.window_frees_in(now) if client else 0,
         }

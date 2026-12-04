@@ -442,3 +442,63 @@ class TestConfigurableTtls:
         """A typo in a launchd plist must never be read as "no limit"."""
         monkeypatch.setenv("OP_LOCAL_HARD_TTL", bad)
         assert LockPolicy().hard_ttl_s == 12 * 60 * 60
+
+
+class TestMinuteWindow:
+    """`status` exposes the sliding minute, counted across every process of a client.
+
+    A caller that paces itself on its own reads cannot see another process of the
+    same client: a `--apply` run right after a dry run hit the 11th read that way
+    (2026-12-04). The daemon is the only place that sees them all.
+    """
+
+    def _session(self, clock):
+        session = DaemonSession(policy=LockPolicy(quota=QuotaPolicy(max_secrets_per_auth=99)), clock=clock)
+        session.adopt(_FakeAccountService())
+        session.authorize("cli")
+        return session
+
+    def test_minute_window_counts_recent_reads_and_when_they_free(self):
+        clock = FakeClock()
+        session = self._session(clock)
+        for _ in range(3):
+            session.spend_secret("cli")
+            clock.advance(1)
+        described = session.describe("cli")
+        assert described["secrets_this_minute"] == 3
+        assert described["max_secrets_per_minute"] == 10
+        # oldest read is 3 s old
+        assert described["minute_frees_in"] == pytest.approx(57)
+
+        clock.advance(61)
+        described = session.describe("cli")
+        assert described["secrets_this_minute"] == 0
+        assert described["minute_frees_in"] == 0
+
+    def test_minute_window_reading_never_mutates_the_reads(self):
+        clock = FakeClock()
+        session = self._session(clock)
+        session.spend_secret("cli")
+        clock.advance(61)
+        session.describe("cli")
+        assert len(session.clients["cli"].recent_reads) == 1
+
+    def test_minute_window_line_rendered_by_status(self, monkeypatch, capsys):
+        from onepassword_local_search.CliSimple import CliSimple
+
+        status = {
+            "state": "authorized", "biometry": "stub", "biometry_usable": True,
+            "idle_expires_in": None, "hard_expires_in": None, "secrets_remaining": 22,
+            "secrets_this_minute": 3, "max_secrets_per_minute": 10, "minute_frees_in": 57.6,
+            "sealed_until": None, "accounts": [],
+        }
+
+        class _Client:
+            def request(self, cmd, params=None, timeout=None):
+                return status
+
+        cli = CliSimple("op-local", "status")
+        monkeypatch.setattr(cli, "_client", lambda: _Client())
+        cli.run()
+        # sync-autoupdate-locks parses this exact line; its bats stub copies it.
+        assert "this minute    : 3 of 10, frees in 58s\n" in capsys.readouterr().out

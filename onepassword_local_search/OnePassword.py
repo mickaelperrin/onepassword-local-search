@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from getpass import getpass
 
+from onepassword_local_search.exceptions.DaemonQuotaExceeded import DaemonQuotaExceeded
 from onepassword_local_search.exceptions.ManagedException import ManagedException
 from onepassword_local_search.lib.utils import SimpleFormatter
 from onepassword_local_search.models.Item import Item
@@ -74,10 +75,30 @@ class OnePassword:
 
     def is_authenticated(self, account_uuids=None) -> bool:
         if account_uuids is None:
+            if self._daemon_has_keys():
+                return True
             return bool(self.accountService.decryptors)
         if isinstance(account_uuids, str):
             account_uuids = [account_uuids]
         return all(uuid_ in self.accountService.decryptors for uuid_ in account_uuids)
+
+    def _daemon_has_keys(self) -> bool:
+        """Whether a listening daemon holds unlocked keys. `status` spends no quota.
+
+        The socket is vetted by `available()` first, as in `_try_daemon`: the
+        client token is never sent to a socket that failed that check.
+        """
+        try:
+            from onepassword_local_search.daemon.client import DaemonClient
+        except ImportError:
+            return False
+        client = DaemonClient()
+        if not client.available():
+            return False
+        try:
+            return bool(client.request("status").get("has_keys"))
+        except Exception:
+            return False
 
     def lock(self) -> None:
         self.accountService.lock()
@@ -96,9 +117,12 @@ class OnePassword:
         every invocation derives keys from scratch and asks for a master
         password. With it, the answer costs a socket round trip.
 
-        Silence is the right behaviour on every failure here. No daemon, locked,
-        quota spent -- each means "fall back to doing it locally", which still
-        works, just more slowly and with a prompt. Only `get` is routed: the
+        Silence is the right behaviour on most failures here. No daemon, locked
+        -- each means "fall back to doing it locally", which still works, just
+        more slowly and with a prompt. A quota refusal is the exception: it raises
+        `DaemonQuotaExceeded`, because falling back would prompt for a master
+        password, which a script reading stdin from /dev/null turns into a silent
+        failure that hides the real cause. Only `get` is routed: the
         daemon returns list items as plain dicts, while `get_items` is contracted
         to return `Item` objects that `onepassword-tools` calls methods on.
         """
@@ -110,6 +134,7 @@ class OnePassword:
                 DaemonFailure,
                 DaemonUnavailable,
             )
+            from onepassword_local_search.daemon.protocol import ErrorCode
         except ImportError:
             return None
         client = DaemonClient()
@@ -117,7 +142,11 @@ class OnePassword:
             return None
         try:
             return client.request("get", {"item_uuid": uuid, "field": field})["value"]
-        except (DaemonUnavailable, DaemonFailure, KeyError, TypeError):
+        except DaemonFailure as exc:
+            if exc.code == ErrorCode.QUOTA_EXCEEDED:
+                raise DaemonQuotaExceeded(exc.message) from exc
+            return None
+        except (DaemonUnavailable, KeyError, TypeError):
             return None
 
     def get(self, uuid, field=None, custom_mapping=None, output=True):

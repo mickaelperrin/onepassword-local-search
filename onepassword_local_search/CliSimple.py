@@ -1,10 +1,14 @@
 from sys import exit
 from onepassword_local_search.exceptions.Hook import exception_handler
 from onepassword_local_search.exceptions.ManagedException import ManagedException
+from onepassword_local_search.exceptions.DaemonQuotaExceeded import DaemonQuotaExceeded
 from onepassword_local_search.OnePassword import OnePassword
 from argparse import ArgumentParser, Namespace
 import sys
 sys.excepthook = exception_handler
+
+#: sysexits.h EX_TEMPFAIL: the daemon refused for now, retrying later will work.
+EX_TEMPFAIL = 75
 
 
 class CliSimple:
@@ -32,7 +36,7 @@ class CliSimple:
         action_list.add_argument('--filter-operator', help='filter operator when multiple filters (default AND)', default='AND')
         action_list.add_argument('--output-encoding', help='encode values in one of the supported format: (json)', default=None)
 
-        action_is_authenticated = subparsers.add_parser('is-authenticated', help='check if authenticated locally')
+        action_is_authenticated = subparsers.add_parser('is-authenticated', help='check if the daemon or this process holds unlocked keys')
 
         action_version = subparsers.add_parser('version')
 
@@ -95,6 +99,11 @@ class CliSimple:
                 custom_uuid_mapping = 'LASTPASS'
             self.onePassword = OnePassword(custom_uuid_mapping=custom_uuid_mapping, disable_session_caching=self.args.disable_session_caching)
             return getattr(self, self.args.command.replace('-', '_'))()
+        except DaemonQuotaExceeded as e:
+            # Before ManagedException, and with its own code: a script must be able
+            # to tell "wait a minute" from "this secret cannot be read".
+            print(f'op-local: quota exceeded: {e}', file=sys.stderr)
+            sys.exit(EX_TEMPFAIL)
         except ManagedException as e:
             print(e.args[0], file=sys.stderr)
             sys.exit(1)
@@ -169,6 +178,10 @@ class CliSimple:
         if status.get('hard_expires_in') is not None:
             print(f"keys discarded in: {int(status['hard_expires_in'] / 60)}min")
         print(f"secrets left   : {status['secrets_remaining']} of this authorisation")
+        if 'secrets_this_minute' in status:
+            # Callers parse this line (sync-autoupdate-locks `secret_pace`): keep its shape.
+            print(f"this minute    : {status['secrets_this_minute']} of "
+                  f"{status['max_secrets_per_minute']}, frees in {status['minute_frees_in']:.0f}s")
         if status.get('sealed_until'):
             import time as _time
             until = _time.strftime('%Y-%m-%d %H:%M', _time.localtime(status['sealed_until']))
