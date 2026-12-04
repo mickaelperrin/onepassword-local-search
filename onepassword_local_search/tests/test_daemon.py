@@ -502,3 +502,20 @@ class TestMinuteWindow:
         cli.run()
         # sync-autoupdate-locks parses this exact line; its bats stub copies it.
         assert "this minute    : 3 of 10, frees in 58s\n" in capsys.readouterr().out
+
+
+class TestStatusJson:
+    def test_status_json_prints_the_daemon_dict(self, monkeypatch, capsys):
+        from onepassword_local_search.CliSimple import CliSimple
+
+        status = {"state": "authorized", "secrets_this_minute": 4, "max_secrets_per_minute": 10,
+                  "minute_frees_in": 31.2, "secrets_remaining": 21}
+
+        class _Client:
+            def request(self, cmd, params=None, timeout=None):
+                return status
+
+        cli = CliSimple("op-local", "status", "--json")
+        monkeypatch.setattr(cli, "_client", lambda: _Client())
+        cli.run()
+        assert json.loads(capsys.readouterr().out) == status

@@ -45,6 +45,8 @@ class CliSimple:
         action_unlock = subparsers.add_parser('unlock', help='derive the keys and keep them in the daemon')
         action_lock = subparsers.add_parser('lock', help='discard the keys the daemon holds')
         action_status = subparsers.add_parser('status', help='what the daemon currently holds')
+        action_status.add_argument('--json', action='store_true',
+                                   help='print the daemon status as JSON (for scripts; no secret in it)')
 
         action_daemon = subparsers.add_parser('daemon', help='run or install the local daemon')
         action_daemon.add_argument('subcommand', choices=['run', 'install', 'uninstall', 'restart'])
@@ -172,6 +174,11 @@ class CliSimple:
         except DaemonUnavailable as exc:
             print(f'daemon: not running ({exc})')
             sys.exit(1)
+        if getattr(self.args, 'json', False):
+            # The machine contract: scripts read this, not the aligned text below.
+            import json as _json
+            print(_json.dumps(status, sort_keys=True))
+            return
         print(f"state          : {status['state']}")
         print(f"biometry       : {status['biometry']}"
               f"{'' if status['biometry_usable'] else '  (degraded: master password required)'}")
