@@ -12,9 +12,12 @@ in our own database instead of inside 1Password's.
 
 from __future__ import annotations
 
+import os
+import sys
 from getpass import getpass
 
 from onepassword_local_search.exceptions.DaemonQuotaExceeded import DaemonQuotaExceeded
+from onepassword_local_search.exceptions.DaemonRefused import DaemonRefused
 from onepassword_local_search.exceptions.ManagedException import ManagedException
 from onepassword_local_search.lib.utils import SimpleFormatter
 from onepassword_local_search.models.Item import Item
@@ -25,7 +28,29 @@ from onepassword_local_search.services.StorageService import StorageService
 
 
 def _prompt_for_password(email: str) -> str:
-    return getpass(f"Master password for {email}: ")
+    try:
+        return getpass(f"Master password for {email}: ")
+    except EOFError:
+        # getpass found neither a terminal nor anything on stdin: say so, instead
+        # of the empty line that `str(EOFError())` prints.
+        raise ManagedException(
+            f"no terminal to ask the master password of {email}; run `op-local unlock` first"
+        ) from None
+
+
+def _has_controlling_tty() -> bool:
+    """Whether a master password prompt can reach a human.
+
+    The same test `getpass` makes: it opens /dev/tty and only falls back to stdin
+    when there is no controlling terminal. So a redirected stdin inside a
+    terminal still gets its prompt; only a process with no terminal at all does not.
+    """
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return sys.stdin is not None and sys.stdin.isatty()
+    os.close(fd)
+    return True
 
 
 class OnePassword:
@@ -117,12 +142,15 @@ class OnePassword:
         every invocation derives keys from scratch and asks for a master
         password. With it, the answer costs a socket round trip.
 
-        Silence is the right behaviour on most failures here. No daemon, locked
-        -- each means "fall back to doing it locally", which still works, just
-        more slowly and with a prompt. A quota refusal is the exception: it raises
-        `DaemonQuotaExceeded`, because falling back would prompt for a master
-        password, which a script reading stdin from /dev/null turns into a silent
-        failure that hides the real cause. Only `get` is routed: the
+        No daemon means "fall back to doing it locally", silently: that still
+        works, just more slowly and with a prompt. A refusal from the daemon is
+        never silent. A quota refusal raises `DaemonQuotaExceeded`, because
+        falling back would prompt for a master password, which a script reading
+        stdin from /dev/null turns into a failure that hides the real cause. A
+        presence refusal (`unauthorized`, `biometry_unavailable`) is named on
+        stderr, then falls back only when a terminal can take the prompt, and
+        raises `DaemonRefused` otherwise. Any other refusal (`locked`,
+        `untrusted_peer`...) is named on stderr and falls back. Only `get` is routed: the
         daemon returns list items as plain dicts, while `get_items` is contracted
         to return `Item` objects that `onepassword-tools` calls methods on.
         """
@@ -145,6 +173,10 @@ class OnePassword:
         except DaemonFailure as exc:
             if exc.code == ErrorCode.QUOTA_EXCEEDED:
                 raise DaemonQuotaExceeded(exc.message) from exc
+            # Only the code and the daemon's message: never anything read.
+            print(f"op-local: daemon refused ({exc.code}): {exc.message}", file=sys.stderr)
+            if exc.code in (ErrorCode.UNAUTHORIZED, ErrorCode.BIOMETRY_UNAVAILABLE) and not _has_controlling_tty():
+                raise DaemonRefused(exc.code, exc.message) from exc
             return None
         except (DaemonUnavailable, KeyError, TypeError):
             return None

@@ -2,6 +2,7 @@ from sys import exit
 from onepassword_local_search.exceptions.Hook import exception_handler
 from onepassword_local_search.exceptions.ManagedException import ManagedException
 from onepassword_local_search.exceptions.DaemonQuotaExceeded import DaemonQuotaExceeded
+from onepassword_local_search.exceptions.DaemonRefused import DaemonRefused
 from onepassword_local_search.OnePassword import OnePassword
 from argparse import ArgumentParser, Namespace
 import sys
@@ -11,6 +12,8 @@ sys.excepthook = exception_handler
 #: authorisation). It also de-authorised the client: the next read needs a
 #: Touch ID, and for the per-authorisation quota waiting alone does not help.
 EX_TEMPFAIL = 75
+#: The daemon refused the presence proof and no terminal could ask instead.
+EX_NOPERM = 77
 
 
 class CliSimple:
@@ -108,6 +111,11 @@ class CliSimple:
             # to tell "wait a minute" from "this secret cannot be read".
             print(f'op-local: quota exceeded: {e}', file=sys.stderr)
             sys.exit(EX_TEMPFAIL)
+        except DaemonRefused as e:
+            # The daemon wanted a presence proof and no terminal could take a
+            # master password instead: "nobody approved this read", not "unreadable".
+            print(f'op-local: daemon refused: {e}', file=sys.stderr)
+            sys.exit(EX_NOPERM)
         except ManagedException as e:
             print(e.args[0], file=sys.stderr)
             sys.exit(1)
