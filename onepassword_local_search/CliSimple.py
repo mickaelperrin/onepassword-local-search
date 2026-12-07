@@ -138,10 +138,15 @@ class CliSimple:
         return DaemonClient()
 
     def unlock(self):
-        from onepassword_local_search.daemon.client import DaemonFailure, DaemonUnavailable, UNLOCK_TIMEOUT_S
+        from onepassword_local_search.daemon.client import (
+            DaemonFailure, DaemonSocketRejected, DaemonUnavailable, UNLOCK_TIMEOUT_S,
+        )
 
         try:
             result = self._client().request('unlock', timeout=UNLOCK_TIMEOUT_S)
+        except DaemonSocketRejected as exc:
+            # Not "start it": a daemon may be running behind a socket we refuse to trust.
+            raise ManagedException(str(exc))
         except DaemonUnavailable as exc:
             raise ManagedException(
                 f'{exc}\nStart it with: op-local daemon run'
@@ -158,19 +163,24 @@ class CliSimple:
             print(f"{mark} {account['email']}{detail}{via}")
 
     def lock(self):
-        from onepassword_local_search.daemon.client import DaemonUnavailable
+        from onepassword_local_search.daemon.client import DaemonSocketRejected, DaemonUnavailable
 
         try:
             self._client().request('lock')
             print('locked; the Touch ID seal is destroyed too, so the next unlock needs a master password')
+        except DaemonSocketRejected as exc:
+            raise ManagedException(f'{exc}\nsocket rejected: the daemon may still hold keys')
         except DaemonUnavailable:
             print('no daemon running; nothing to lock')
 
     def status(self):
-        from onepassword_local_search.daemon.client import DaemonUnavailable
+        from onepassword_local_search.daemon.client import DaemonSocketRejected, DaemonUnavailable
 
         try:
             status = self._client().request('status')
+        except DaemonSocketRejected as exc:
+            print(f'daemon: socket rejected ({exc})')
+            sys.exit(1)
         except DaemonUnavailable as exc:
             print(f'daemon: not running ({exc})')
             sys.exit(1)

@@ -52,6 +52,15 @@ class DaemonUnavailable(Exception):
     """No daemon answered: no socket, refused, or malformed reply."""
 
 
+class DaemonSocketRejected(DaemonUnavailable):
+    """The socket failed the ownership check, so the client refused to use it.
+
+    A subclass so that callers that only want "no daemon" keep working, while
+    the CLI can tell it apart: a daemon may well be running behind it and still
+    hold keys, so `lock` must never report it as "nothing to lock".
+    """
+
+
 class DaemonFailure(Exception):
     """The daemon answered, and said no."""
 
@@ -67,7 +76,8 @@ def socket_looks_usable(path: Path | None = None) -> bool:
     Ownership and permissions are checked on both the socket and its parent,
     because this channel carries passwords in the clear: a socket someone else
     can write to, or sitting in a directory someone else can write to, is one
-    that could have been replaced.
+    that could have been replaced. `DaemonClient.request()` applies it before
+    every request, ahead of reading the client token.
     """
     path = path or paths.socket_path()
     try:
@@ -114,6 +124,14 @@ class DaemonClient:
         return TIMEOUTS_S.get(cmd, DEFAULT_TIMEOUT_S)
 
     def request(self, cmd: str, params: dict | None = None, timeout: float | None = None):
+        # First, before `self.token` is read: the token must never be sent to,
+        # nor even loaded for, a socket that could have been replaced.
+        if not self.available():
+            if not os.path.lexists(self.socket_path):
+                raise DaemonUnavailable(f"no daemon socket at {self.socket_path}")
+            raise DaemonSocketRejected(
+                f"refusing {self.socket_path}: not a socket owned by you in a private directory"
+            )
         payload = json.dumps(
             {
                 "id": 1,
