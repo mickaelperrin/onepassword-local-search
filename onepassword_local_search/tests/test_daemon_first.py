@@ -28,18 +28,27 @@ from onepassword_local_search.services.StorageService import (
 
 @pytest.fixture
 def tcc_refuses(monkeypatch, tmp_path):
-    """Every open of the database is refused as TCC refuses it. Counts the attempts."""
+    """Opens of 1Password's database are refused as TCC refuses them; other opens work.
+
+    `attempts` records each refused open, so a test can assert both how many there were
+    and that they targeted the database.
+    """
     database = tmp_path / "1password.sqlite"
     database.write_bytes(b"")
     attempts = []
+    real_connect = sqlite3.connect
 
-    def _refuse(*args, **kwargs):
-        attempts.append(args)
-        raise sqlite3.DatabaseError("authorization denied")
+    def _refuse_the_database(target, *args, **kwargs):
+        if str(database) in str(target):
+            attempts.append(target)
+            raise sqlite3.DatabaseError("authorization denied")
+        return real_connect(target, *args, **kwargs)
 
-    monkeypatch.setattr(sqlite3, "connect", _refuse)
+    monkeypatch.setattr(sqlite3, "connect", _refuse_the_database)
     monkeypatch.setattr(StorageService, "guess_database_path", staticmethod(lambda: str(database)))
-    # Neither reads 1Password's container, and neither is under test here.
+    # Kept out of the user's own files: the op config and our mapping database live
+    # in the home directory. The config is never read on these paths (storage is
+    # refused first), hence the bare stand-in.
     monkeypatch.setattr(onepassword_module, "ConfigFileService", lambda: object())
     monkeypatch.setattr(
         onepassword_module, "MappingStore", lambda: type("M", (), {"lookup": staticmethod(lambda uuid: None)})()
@@ -111,12 +120,14 @@ class TestTccRefusalIsNamed:
         assert err.strip() != "authorization denied"
         # Refused once, not retried read-write: the fallback would hide the cause.
         assert len(attempts) == 1
+        assert str(tcc_refuses[0]) in str(attempts[0])
 
     def test_tcc_refusal_skips_the_read_write_fallback(self, tcc_refuses):
         database, attempts = tcc_refuses
         with pytest.raises(DatabaseAccessDenied):
             StorageService(str(database))
         assert len(attempts) == 1
+        assert str(database) in str(attempts[0])
 
 
 class TestDaemonStatusNamesTheRefusal:
@@ -136,3 +147,33 @@ class TestDaemonStatusNamesTheRefusal:
             call(service, "status")
         assert excinfo.value.code == ErrorCode.INTERNAL
         assert "TCC" in excinfo.value.message
+
+
+class TestRefusalOnALiveStorage:
+    """A daemon that loses Full Disk Access meets the refusal on an open storage."""
+
+    def test_refused_reopen_is_named(self, monkeypatch, fixture_db):
+        storage = StorageService(str(fixture_db.path))
+        storage.connection.close()
+
+        def _refuse(*args, **kwargs):
+            raise sqlite3.DatabaseError("authorization denied")
+
+        monkeypatch.setattr(sqlite3, "connect", _refuse)
+        with pytest.raises(DatabaseAccessDenied):
+            storage.get_accounts()
+
+    def test_refused_read_is_named_without_reconnecting(self, fixture_db):
+        storage = StorageService(str(fixture_db.path))
+        reconnects = []
+
+        class _Refusing:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.DatabaseError("authorization denied")
+
+        storage._local.connection = _Refusing()
+        storage._reconnect = lambda: reconnects.append(1)
+        with pytest.raises(DatabaseAccessDenied):
+            storage.get_accounts()
+        assert reconnects == []
+

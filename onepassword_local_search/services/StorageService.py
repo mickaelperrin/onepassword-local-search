@@ -233,13 +233,10 @@ class StorageService:
                 raise
             if _is_tcc_denial(error):
                 raise DatabaseAccessDenied(self.database_path) from error
+            # A reopen TCC refuses raises `DatabaseAccessDenied` from `_connect`, whose
+            # probe query runs before this retry: no second translation needed here.
             self._reconnect()
-            try:
-                return self.connection.execute(sql, parameters)
-            except sqlite3.DatabaseError as retry_error:
-                if _is_tcc_denial(retry_error):
-                    raise DatabaseAccessDenied(self.database_path) from retry_error
-                raise
+            return self.connection.execute(sql, parameters)
 
     def close(self) -> None:
         """Close every thread's connection.
