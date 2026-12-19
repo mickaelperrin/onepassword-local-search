@@ -69,6 +69,37 @@ class UnsupportedSchemaError(ManagedException):
     """
 
 
+#: What SQLite says (SQLITE_AUTH, raised as `sqlite3.DatabaseError`) when macOS
+#: refuses the open. Measured from an Eyemux shell on 2026-12-19: the stat passes,
+#: `sqlite3.connect` itself fails.
+TCC_DENIAL_TEXT = "authorization denied"
+
+
+class DatabaseAccessDenied(ManagedException):
+    """macOS (TCC) refused this process access to 1Password's Group Container.
+
+    TCC judges the *responsible* process: the app that launched the shell, not the
+    shell. A terminal app without Full Disk Access therefore cannot open the
+    database, while the daemon -- launched by its own app, which holds that access
+    -- can. Its own class so that the daemon never mistakes it for an ordinary
+    failure and swallows it.
+    """
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(
+            f"macOS (TCC) denied access to the 1Password database ({path}) to the application "
+            "responsible for this process.\n"
+            "Grant that application Full Disk Access (System Settings > Privacy & Security), "
+            "or let the daemon serve the read: `get` goes through it when it holds the keys -- "
+            "`op-local unlock` if it is locked, `op-local daemon install` if it is not running. "
+            "`list` always needs direct access."
+        )
+
+
+def _is_tcc_denial(error: BaseException) -> bool:
+    return isinstance(error, sqlite3.DatabaseError) and TCC_DENIAL_TEXT in str(error).lower()
+
+
 class StorageService:
     """Reads accounts, keysets, vaults and items. Decrypts nothing."""
 
@@ -143,7 +174,13 @@ class StorageService:
             )
             connection.execute("SELECT 1 FROM sqlite_master LIMIT 1")
             mode = "mode=ro"
-        except sqlite3.OperationalError:
+        except sqlite3.DatabaseError as error:
+            # A TCC refusal is not a WAL problem: reopening read-write would be refused
+            # just the same, and would hide the cause behind a second error.
+            if _is_tcc_denial(error):
+                raise DatabaseAccessDenied(path) from error
+            if not isinstance(error, sqlite3.OperationalError):
+                raise
             connection = sqlite3.connect(
                 str(path), isolation_level=None, check_same_thread=False
             )
@@ -194,8 +231,15 @@ class StorageService:
                 # A refused write. Reopening would not make it succeed, and must not:
                 # refusing is the point of this class.
                 raise
+            if _is_tcc_denial(error):
+                raise DatabaseAccessDenied(self.database_path) from error
             self._reconnect()
-            return self.connection.execute(sql, parameters)
+            try:
+                return self.connection.execute(sql, parameters)
+            except sqlite3.DatabaseError as retry_error:
+                if _is_tcc_denial(retry_error):
+                    raise DatabaseAccessDenied(self.database_path) from retry_error
+                raise
 
     def close(self) -> None:
         """Close every thread's connection.

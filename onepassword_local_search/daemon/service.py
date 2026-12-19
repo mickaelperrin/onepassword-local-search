@@ -115,6 +115,7 @@ def sanitize_text(value):
 from onepassword_local_search.services.AccountService import AccountService, load_unlock_chains
 from onepassword_local_search.services.ConfigFileService import ConfigFileService
 from onepassword_local_search.services.StorageService import (
+    DatabaseAccessDenied,
     StorageService,
     UnsupportedSchemaError,
 )
@@ -282,6 +283,11 @@ class DaemonService:
                         ),
                     }
                 )
+        except DatabaseAccessDenied as exc:
+            # Not an ordinary miss: a daemon that lost its Full Disk Access would
+            # otherwise answer `status` with no accounts and no reason. No new error
+            # code: the Raycast client knows `internal` and shows its message.
+            raise DaemonError(ErrorCode.INTERNAL, str(exc)) from exc
         except ManagedException:
             pass
         return {

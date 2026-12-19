@@ -54,9 +54,7 @@ def _has_controlling_tty() -> bool:
 
 
 class OnePassword:
-    storageService: StorageService
     configFileService: ConfigFileService
-    accountService: AccountService
     mappingStore: MappingStore
 
     def __init__(
@@ -66,16 +64,49 @@ class OnePassword:
         password_provider=None,
         database_path=None,
     ) -> None:
-        self.storageService = StorageService(database_path)
-        self.storageService.assert_schema()
+        # The database is opened on first use, not here. It lives in 1Password's
+        # Group Container, which TCC refuses to a terminal app without Full Disk
+        # Access (Eyemux, measured 2026-12-19); opening it eagerly made every `get`
+        # fail before the daemon -- which holds that access -- was even asked.
+        self._database_path = database_path
+        self._password_provider = password_provider or _prompt_for_password
+        self._storage = None
+        self._accounts = None
         self.configFileService = ConfigFileService()
-        self.accountService = AccountService(
-            self.storageService,
-            self.configFileService,
-            password_provider=password_provider or _prompt_for_password,
-        )
         self.mappingStore = MappingStore()
         self.custom_uuid_mapping = custom_uuid_mapping
+
+    # Both accessors read with `getattr` and both have setters: tests build an
+    # instance with `__new__` and assign `accountService` on it directly.
+
+    @property
+    def storageService(self) -> StorageService:
+        storage = getattr(self, "_storage", None)
+        if storage is None:
+            storage = StorageService(getattr(self, "_database_path", None))
+            storage.assert_schema()
+            self._storage = storage
+        return storage
+
+    @storageService.setter
+    def storageService(self, value: StorageService) -> None:
+        self._storage = value
+
+    @property
+    def accountService(self) -> AccountService:
+        accounts = getattr(self, "_accounts", None)
+        if accounts is None:
+            accounts = AccountService(
+                self.storageService,
+                self.configFileService,
+                password_provider=getattr(self, "_password_provider", None) or _prompt_for_password,
+            )
+            self._accounts = accounts
+        return accounts
+
+    @accountService.setter
+    def accountService(self, value: AccountService) -> None:
+        self._accounts = value
 
     # -- unlocking -----------------------------------------------------------
 
