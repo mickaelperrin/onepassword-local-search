@@ -129,14 +129,25 @@ class OnePassword:
             details = "; ".join(f"{r.email or r.account_uuid}: {r.detail}" for r in results)
             raise ManagedException(f"no account could be unlocked ({details})")
 
+    def _loaded_decryptors(self) -> dict:
+        """The keys this process holds, without building the account service for it.
+
+        A fresh process holds none, so answering "no" must not open the database:
+        from a terminal TCC refuses, `is-authenticated` would print the refusal
+        instead of a plain no.
+        """
+        accounts = getattr(self, "_accounts", None)
+        return accounts.decryptors if accounts is not None else {}
+
     def is_authenticated(self, account_uuids=None) -> bool:
         if account_uuids is None:
             if self._daemon_has_keys():
                 return True
-            return bool(self.accountService.decryptors)
+            return bool(self._loaded_decryptors())
         if isinstance(account_uuids, str):
             account_uuids = [account_uuids]
-        return all(uuid_ in self.accountService.decryptors for uuid_ in account_uuids)
+        decryptors = self._loaded_decryptors()
+        return all(uuid_ in decryptors for uuid_ in account_uuids)
 
     def _daemon_has_keys(self) -> bool:
         """Whether a listening daemon holds unlocked keys. `status` spends no quota.
@@ -157,7 +168,9 @@ class OnePassword:
             return False
 
     def lock(self) -> None:
-        self.accountService.lock()
+        # Nothing loaded, nothing to discard: no reason to open the database.
+        if getattr(self, "_accounts", None) is not None:
+            self._accounts.lock()
 
     # -- reads ---------------------------------------------------------------
 

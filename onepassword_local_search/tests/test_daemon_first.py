@@ -82,6 +82,19 @@ class TestServedByTheDaemon:
         assert attempts == []
 
 
+class TestNoKeysNoOpen:
+    def test_is_authenticated_answers_no_without_opening(self, monkeypatch, tcc_refuses):
+        database, attempts = tcc_refuses
+        _daemon(monkeypatch, available=False)
+
+        op = onepassword_module.OnePassword(database_path=str(database))
+
+        assert op.is_authenticated() is False
+        assert op.is_authenticated(["someaccount"]) is False
+        op.lock()
+        assert attempts == []
+
+
 class TestTccRefusalIsNamed:
     @pytest.mark.parametrize("argv", [("get", "someuuid", "password"), ("list",)])
     def test_tcc_refusal_exits_1_with_cause_and_remedy(self, monkeypatch, capsys, tcc_refuses, argv):
